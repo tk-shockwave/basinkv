@@ -532,7 +532,8 @@ public:
     );
 
     // Free the shared 1-layer GPU prefill scratch pair and prefill mask (e.g., on transition to decode or clear).
-    void release_prefill_scratch(cudaStream_t stream = nullptr);
+    // Returns false if synchronization or deallocation failed (preserving pointers when sync fails).
+    bool release_prefill_scratch(cudaStream_t stream = nullptr);
 
     bool has_prefill_scratch() const noexcept {
         return prefill_scratch_k_ != nullptr || prefill_scratch_v_ != nullptr || prefill_mask_f16_ != nullptr;
@@ -969,7 +970,7 @@ public:
         void** out_mask,
         size_t* out_cap_bytes = nullptr
     );
-    void release_prefill_scratch(cudaStream_t stream = nullptr);
+    bool release_prefill_scratch(cudaStream_t stream = nullptr);
     bool has_prefill_scratch() const noexcept;
 
     // Shared 1-layer decode gather scratch (lazily allocated for non-contiguous active slot subsets)
@@ -1383,7 +1384,7 @@ public:
         size_t* out_kv_rows_bytes,
         int32_t* out_kv_rows_cols
     );
-    void release_prefill_scratch(cudaStream_t stream = nullptr);
+    bool release_prefill_scratch(cudaStream_t stream = nullptr);
 
     // Stage 1: Append k_raw + inp_pos to recent-tail ring & host backup, emit raw means & member-0 M-RoPE pos
     OasisGgmlStatus pool_raw_mean_f32(

@@ -395,7 +395,7 @@ public:
                                             int32_t* out_cap_tokens = nullptr);
     OasisMetalStatus ensure_prefill_mask(size_t min_bytes, void** out_mask,
                                          size_t* out_cap_bytes = nullptr);
-    void release_prefill_scratch();
+    bool release_prefill_scratch();
 
     OasisMetalStatus get_hot_kv_ptrs(int32_t layer, OasisMetalHotKvView* out_view) const;
     OasisMetalStatus layer_view(int32_t layer, OasisMetalLayerView* out_view);  // synchronizes
@@ -471,7 +471,7 @@ public:
                                             int32_t* out_cap_tokens = nullptr);
     OasisMetalStatus ensure_prefill_mask(size_t min_bytes, void** out_mask,
                                          size_t* out_cap_bytes = nullptr);
-    void release_prefill_scratch();
+    bool release_prefill_scratch();
 
     // Shared decode gather scratch (lazily allocated) for non-contiguous active slot subsets.
     OasisMetalStatus ensure_decode_gather(void** out_k, void** out_v, void** out_mask, int32_t** out_rel_pos,
@@ -672,7 +672,7 @@ public:
                                             void** out_k, void** out_v, void** out_mask,
                                             size_t* out_kv_bytes, size_t* out_mask_bytes,
                                             int32_t* out_kv_len, int32_t* out_p_cap);
-    void release_prefill_scratch();
+    bool release_prefill_scratch();
 
     // Stage 1: Append k_raw + inp_pos to recent-tail ring & host backup, emit raw means & member-0 M-RoPE pos
     OasisMetalStatus pool_raw_mean_f32(int32_t layer, const int32_t* slot_ids, const int32_t* start_positions,

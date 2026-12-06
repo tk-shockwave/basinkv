@@ -6960,7 +6960,7 @@ OasisGgmlStatus OasisGgmlPool::reset_all(cudaStream_t main_stream) {
         // Ensure any in-flight non-blocking caller streams finish reading slabs/scratch before reset
         cudaError_t err = cudaDeviceSynchronize();
         if (err != cudaSuccess) return set_cuda_error(err, "cudaDeviceSynchronize(reset_all_pre)");
-        release_prefill_scratch(nullptr);
+        if (!release_prefill_scratch(nullptr)) return OasisGgmlStatus::CUDA_ERROR;
     }
 
     for (int32_t l = 0; l < cfg_.n_full_layers; ++l) {
@@ -7318,7 +7318,7 @@ OasisGgmlStatus OasisGgmlPool::truncate_all(int32_t new_seq_len, cudaStream_t ma
         // Wait for any in-flight non-blocking caller streams & bg_stream before mutating slabs/scratch
         cudaError_t err = cudaDeviceSynchronize();
         if (err != cudaSuccess) return set_cuda_error(err, "cudaDeviceSynchronize(truncate_all_pre)");
-        release_prefill_scratch(nullptr);
+        if (!release_prefill_scratch(nullptr)) return OasisGgmlStatus::CUDA_ERROR;
     }
 
     int32_t max_len = 0;
@@ -9101,15 +9101,27 @@ OasisGgmlStatus OasisGgmlPool::ensure_prefill_scratch(
         if (prefill_scratch_k_ != nullptr || prefill_scratch_v_ != nullptr) {
             cudaError_t sync_err = cudaDeviceSynchronize();
             if (sync_err != cudaSuccess) return set_cuda_error(sync_err, "cudaDeviceSynchronize(grow_prefill_scratch)");
+            cudaError_t free_err = cudaSuccess;
             if (prefill_scratch_k_) {
-                (void) cudaFree(prefill_scratch_k_);
-                prefill_scratch_k_ = nullptr;
+                cudaError_t e = cudaFree(prefill_scratch_k_);
+                if (e == cudaSuccess) {
+                    prefill_scratch_k_ = nullptr;
+                } else if (free_err == cudaSuccess) {
+                    free_err = e;
+                }
             }
             if (prefill_scratch_v_) {
-                (void) cudaFree(prefill_scratch_v_);
-                prefill_scratch_v_ = nullptr;
+                cudaError_t e = cudaFree(prefill_scratch_v_);
+                if (e == cudaSuccess) {
+                    prefill_scratch_v_ = nullptr;
+                } else if (free_err == cudaSuccess) {
+                    free_err = e;
+                }
             }
             prefill_scratch_cap_tokens_ = 0;
+            if (free_err != cudaSuccess) {
+                return set_cuda_error(free_err, "cudaFree(grow_prefill_scratch)");
+            }
         }
 
         int32_t alloc_tokens = static_cast<int32_t>(target_tokens_64);
@@ -9185,7 +9197,11 @@ OasisGgmlStatus OasisGgmlPool::ensure_prefill_mask(
             if (sync_err != cudaSuccess) {
                 return set_cuda_error(sync_err, "cudaDeviceSynchronize(grow_prefill_mask)");
             }
-            (void) cudaFree(prefill_mask_f16_);
+            cudaError_t free_err = cudaFree(prefill_mask_f16_);
+            if (free_err != cudaSuccess) {
+                prefill_mask_cap_bytes_ = 0;
+                return set_cuda_error(free_err, "cudaFree(grow_prefill_mask)");
+            }
             prefill_mask_f16_ = nullptr;
             prefill_mask_cap_bytes_ = 0;
         }
@@ -9212,33 +9228,42 @@ OasisGgmlStatus OasisGgmlPool::ensure_prefill_mask(
     return OasisGgmlStatus::OK;
 }
 
-void OasisGgmlPool::release_prefill_scratch(cudaStream_t stream) {
+bool OasisGgmlPool::release_prefill_scratch(cudaStream_t stream) {
     if (prefill_scratch_k_ == nullptr && prefill_scratch_v_ == nullptr &&
         prefill_mask_f16_ == nullptr) {
         prefill_scratch_cap_tokens_ = 0;
         prefill_mask_cap_bytes_ = 0;
-        return;
+        return true;
     }
     ScopedCudaDevice dev_guard(cfg_.device_id);
-    if (stream != nullptr) {
-        (void) cudaStreamSynchronize(stream);
-    } else {
-        (void) cudaDeviceSynchronize();
+    if (dev_guard.err != cudaSuccess) {
+        (void) set_cuda_error(dev_guard.err, "ScopedCudaDevice(release_prefill_scratch)");
+        return false;
     }
-    if (prefill_scratch_k_) {
-        (void) cudaFree(prefill_scratch_k_);
-        prefill_scratch_k_ = nullptr;
+    const cudaError_t sync_err =
+        (stream != nullptr) ? cudaStreamSynchronize(stream) : cudaDeviceSynchronize();
+    if (initialized_ && sync_err != cudaSuccess) {
+        (void) set_cuda_error(sync_err, "release_prefill_scratch sync");
+        return false;
     }
-    if (prefill_scratch_v_) {
-        (void) cudaFree(prefill_scratch_v_);
-        prefill_scratch_v_ = nullptr;
-    }
-    if (prefill_mask_f16_) {
-        (void) cudaFree(prefill_mask_f16_);
-        prefill_mask_f16_ = nullptr;
-    }
+    bool ok = true;
+    auto free_ptr = [&](void*& ptr, const char* what) {
+        if (ptr != nullptr) {
+            cudaError_t e = cudaFree(ptr);
+            if (e == cudaSuccess || !initialized_) {
+                ptr = nullptr;
+            } else if (ok) {
+                (void) set_cuda_error(e, what);
+                ok = false;
+            }
+        }
+    };
+    free_ptr(prefill_scratch_k_, "cudaFree(prefill_scratch_k)");
+    free_ptr(prefill_scratch_v_, "cudaFree(prefill_scratch_v)");
+    free_ptr(prefill_mask_f16_, "cudaFree(prefill_mask_f16)");
     prefill_scratch_cap_tokens_ = 0;
     prefill_mask_cap_bytes_ = 0;
+    return ok;
 }
 
 OasisGgmlStatus OasisGgmlPool::prefill_materialize_layer_f32(
@@ -10734,10 +10759,15 @@ OasisGgmlStatus OasisGgmlMultiSlotPool::ensure_prefill_mask(
     return st;
 }
 
-void OasisGgmlMultiSlotPool::release_prefill_scratch(cudaStream_t stream) {
-    if (initialized_ && slots_[0]) {
-        slots_[0]->release_prefill_scratch(stream);
+bool OasisGgmlMultiSlotPool::release_prefill_scratch(cudaStream_t stream) {
+    if (!initialized_ || slots_.empty() || !slots_[0]) {
+        return true;
     }
+    const bool ok = slots_[0]->release_prefill_scratch(stream);
+    if (!ok) {
+        last_error_ = slots_[0]->last_error();
+    }
+    return ok;
 }
 
 bool OasisGgmlMultiSlotPool::has_prefill_scratch() const noexcept {
@@ -17411,7 +17441,9 @@ OasisGgmlStatus OasisQsaMultiSlotPool::ensure_prefill_scratch(
 
     if (!prefill_k_ || !d_pf_scores_scratch_ || n_tokens > prefill_cap_tokens_ || mask_q > prefill_cap_q_tile_ ||
         work_q > pf_work_q_cap_ || kv_len > prefill_cap_kv_len_ || p_cap > pf_p_cap_) {
-        release_prefill_scratch(nullptr);
+        if (!release_prefill_scratch(nullptr)) {
+            return OasisGgmlStatus::CUDA_ERROR;
+        }
         ScopedCudaDevice dev_guard(cfg_.device_id);
         if (!dev_guard.ok()) return set_cuda_error(dev_guard.err, "cudaSetDevice(qsa prefill_scratch)");
 
@@ -17529,40 +17561,67 @@ OasisGgmlStatus OasisQsaMultiSlotPool::ensure_prefill_kv_rows(
     return OasisGgmlStatus::OK;
 }
 
-void OasisQsaMultiSlotPool::release_prefill_scratch(cudaStream_t stream) {
-    if (!prefill_k_ && !d_pf_slot_to_pool_ && !d_pf_scores_scratch_ && !d_pf_kv_rows_) return;
+bool OasisQsaMultiSlotPool::release_prefill_scratch(cudaStream_t stream) {
+    const bool any_allocated =
+        prefill_k_ || prefill_v_ || prefill_mask_ ||
+        d_pf_scores_scratch_ || d_pf_topk_scratch_ || d_pf_chunk_topk_ ||
+        d_pf_pool_last_tile_ || d_pf_pool_use_cnt_ ||
+        d_pf_slot_last_tile_ || d_pf_slot_use_cnt_ ||
+        d_pf_kv_rows_ || d_pf_slice_gen_ || d_pf_slice_u_ || d_pf_slice_meta_ ||
+        d_pf_slot_to_pool_ || d_pf_pool_to_slot_ || d_pf_pool_gen_ ||
+        d_pf_slot_ref_ || d_pf_slot_epoch_ || d_pf_clock_hand_ ||
+        d_pf_cur_epoch_ || d_pf_gen_ || d_pf_last_topk_;
+    if (!any_allocated) {
+        return true;
+    }
     ScopedCudaDevice dev_guard(cfg_.device_id);
+    if (!dev_guard.ok()) {
+        (void) set_cuda_error(dev_guard.err, "cudaSetDevice(qsa release_prefill_scratch)");
+        return false;
+    }
     // In-flight prefill tiles / the final-chunk CLOCK warm copy may still read this scratch: fence
     // explicitly instead of relying on cudaFree's implicit synchronization (never called during capture:
     // decode/verify graphs do not reference prefill scratch).
     const cudaError_t sync_err = stream ? cudaStreamSynchronize(stream) : cudaDeviceSynchronize();
     if (initialized_ && sync_err != cudaSuccess) {
         (void) set_cuda_error(sync_err, "qsa release_prefill_scratch sync");
-        return;
+        return false;
     }
-    if (prefill_k_)           { (void) cudaFree(prefill_k_);           prefill_k_           = nullptr; }
-    if (prefill_v_)           { (void) cudaFree(prefill_v_);           prefill_v_           = nullptr; }
-    if (prefill_mask_)        { (void) cudaFree(prefill_mask_);        prefill_mask_        = nullptr; }
-    if (d_pf_scores_scratch_) { (void) cudaFree(d_pf_scores_scratch_); d_pf_scores_scratch_ = nullptr; }
-    if (d_pf_topk_scratch_)   { (void) cudaFree(d_pf_topk_scratch_);   d_pf_topk_scratch_   = nullptr; }
-    if (d_pf_chunk_topk_)     { (void) cudaFree(d_pf_chunk_topk_);     d_pf_chunk_topk_     = nullptr; }
-    if (d_pf_pool_last_tile_) { (void) cudaFree(d_pf_pool_last_tile_); d_pf_pool_last_tile_ = nullptr; }
-    if (d_pf_pool_use_cnt_)   { (void) cudaFree(d_pf_pool_use_cnt_);   d_pf_pool_use_cnt_   = nullptr; }
-    if (d_pf_slot_last_tile_) { (void) cudaFree(d_pf_slot_last_tile_); d_pf_slot_last_tile_ = nullptr; }
-    if (d_pf_slot_use_cnt_)   { (void) cudaFree(d_pf_slot_use_cnt_);   d_pf_slot_use_cnt_   = nullptr; }
-    if (d_pf_kv_rows_)        { (void) cudaFree(d_pf_kv_rows_);        d_pf_kv_rows_        = nullptr; }
-    if (d_pf_slice_gen_)      { (void) cudaFree(d_pf_slice_gen_);      d_pf_slice_gen_      = nullptr; }
-    if (d_pf_slice_u_)        { (void) cudaFree(d_pf_slice_u_);        d_pf_slice_u_        = nullptr; }
-    if (d_pf_slice_meta_)     { (void) cudaFree(d_pf_slice_meta_);     d_pf_slice_meta_     = nullptr; }
-    if (d_pf_slot_to_pool_)   { (void) cudaFree(d_pf_slot_to_pool_);   d_pf_slot_to_pool_   = nullptr; }
-    if (d_pf_pool_to_slot_)   { (void) cudaFree(d_pf_pool_to_slot_);   d_pf_pool_to_slot_   = nullptr; }
-    if (d_pf_pool_gen_)       { (void) cudaFree(d_pf_pool_gen_);       d_pf_pool_gen_       = nullptr; }
-    if (d_pf_slot_ref_)       { (void) cudaFree(d_pf_slot_ref_);       d_pf_slot_ref_       = nullptr; }
-    if (d_pf_slot_epoch_)     { (void) cudaFree(d_pf_slot_epoch_);     d_pf_slot_epoch_     = nullptr; }
-    if (d_pf_clock_hand_)     { (void) cudaFree(d_pf_clock_hand_);     d_pf_clock_hand_     = nullptr; }
-    if (d_pf_cur_epoch_)      { (void) cudaFree(d_pf_cur_epoch_);      d_pf_cur_epoch_      = nullptr; }
-    if (d_pf_gen_)            { (void) cudaFree(d_pf_gen_);            d_pf_gen_            = nullptr; }
-    if (d_pf_last_topk_)      { (void) cudaFree(d_pf_last_topk_);      d_pf_last_topk_      = nullptr; }
+    bool ok = true;
+    auto free_dev = [&](auto*& ptr) {
+        if (ptr) {
+            cudaError_t e = cudaFree(ptr);
+            if (e == cudaSuccess || !initialized_) {
+                ptr = nullptr;
+            } else if (ok) {
+                (void) set_cuda_error(e, "cudaFree(qsa prefill_scratch)");
+                ok = false;
+            }
+        }
+    };
+    free_dev(prefill_k_);
+    free_dev(prefill_v_);
+    free_dev(prefill_mask_);
+    free_dev(d_pf_scores_scratch_);
+    free_dev(d_pf_topk_scratch_);
+    free_dev(d_pf_chunk_topk_);
+    free_dev(d_pf_pool_last_tile_);
+    free_dev(d_pf_pool_use_cnt_);
+    free_dev(d_pf_slot_last_tile_);
+    free_dev(d_pf_slot_use_cnt_);
+    free_dev(d_pf_kv_rows_);
+    free_dev(d_pf_slice_gen_);
+    free_dev(d_pf_slice_u_);
+    free_dev(d_pf_slice_meta_);
+    free_dev(d_pf_slot_to_pool_);
+    free_dev(d_pf_pool_to_slot_);
+    free_dev(d_pf_pool_gen_);
+    free_dev(d_pf_slot_ref_);
+    free_dev(d_pf_slot_epoch_);
+    free_dev(d_pf_clock_hand_);
+    free_dev(d_pf_cur_epoch_);
+    free_dev(d_pf_gen_);
+    free_dev(d_pf_last_topk_);
     prefill_kv_bytes_ = prefill_mask_bytes_ = pf_kv_rows_bytes_ = 0;
     prefill_cap_kv_len_ = prefill_cap_tokens_ = prefill_cap_q_tile_ = pf_work_q_cap_ = pf_p_cap_ = 0;
     pf_kv_rows_cols_ = pf_kv_rows_slices_ = 0;
@@ -17570,6 +17629,7 @@ void OasisQsaMultiSlotPool::release_prefill_scratch(cudaStream_t stream) {
     pf_cur_epoch_host_ = 0u;
     pf_chunk_topk_valid_ = false;
     pf_chunk_q_tile_ = 0;
+    return ok;
 }
 
 // ----------------------------------------------------------------------------

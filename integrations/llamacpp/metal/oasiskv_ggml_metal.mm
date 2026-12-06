@@ -2620,14 +2620,20 @@ OasisMetalStatus OasisMetalPool::ensure_prefill_mask(size_t min_bytes, void** ou
     if (out_cap_bytes) *out_cap_bytes = impl_->scratch_mask_cap_bytes;
     return OasisMetalStatus::OK;
 }
-void OasisMetalPool::release_prefill_scratch() {
-    if (!impl_->initialized) return;
-    (void)impl_->sync();
+bool OasisMetalPool::release_prefill_scratch() {
+    if (!impl_->initialized) return true;
+    if (!impl_->scratch_k.p && !impl_->scratch_v.p && !impl_->scratch_mask.p) {
+        impl_->scratch_cap = 0;
+        impl_->scratch_mask_cap_bytes = 0;
+        return true;
+    }
+    if (impl_->sync() != OasisMetalStatus::OK) return false;
     impl_->release(impl_->scratch_k);
     impl_->release(impl_->scratch_v);
     impl_->release(impl_->scratch_mask);
     impl_->scratch_cap = 0;
     impl_->scratch_mask_cap_bytes = 0;
+    return true;
 }
 
 OasisMetalStatus OasisMetalPool::get_hot_kv_ptrs(int32_t layer, OasisMetalHotKvView* v) const {
@@ -3018,9 +3024,13 @@ OasisMetalStatus OasisMetalMultiSlotPool::ensure_prefill_mask(size_t min_bytes, 
     auto* sp = impl_->slots[0].get();
     return impl_->from_slot(sp, sp->ensure_prefill_mask(min_bytes, out_mask, out_cap_bytes));
 }
-void OasisMetalMultiSlotPool::release_prefill_scratch() {
-    if (!impl_->initialized || !impl_->slots[0]) return;
-    impl_->slots[0]->release_prefill_scratch();
+bool OasisMetalMultiSlotPool::release_prefill_scratch() {
+    if (!impl_->initialized || !impl_->slots[0]) return true;
+    const bool ok = impl_->slots[0]->release_prefill_scratch();
+    if (!ok) {
+        impl_->err = impl_->slots[0]->last_error();
+    }
+    return ok;
 }
 OasisMetalStatus OasisMetalMultiSlotPool::export_slot_state(int32_t s, std::vector<uint8_t>& out) {
     OASIS_TRY(impl_->check_slot(s));
@@ -4038,8 +4048,14 @@ struct OasisMetalQsaMultiSlotImpl {
         verify_cap_kv_len = verify_cap_v_pages = verify_cap_k = verify_cap_slots = 0;
     }
 
-    void release_prefill_scratch() {
-        (void)sync();
+    bool release_prefill_scratch() {
+        if (!prefill_k.p && !prefill_v.p && !prefill_mask.p &&
+            !d_pf_scores_scratch.p && !d_pf_slot_to_pool.p) {
+            prefill_kv_bytes = prefill_mask_bytes = 0;
+            prefill_cap_kv_len = prefill_cap_tokens = prefill_cap_q_tile = pf_work_q_cap = pf_p_cap = 0;
+            return true;
+        }
+        if (initialized && sync() != OasisMetalStatus::OK) return false;
         release(prefill_k);
         release(prefill_v);
         release(prefill_mask);
@@ -4056,6 +4072,7 @@ struct OasisMetalQsaMultiSlotImpl {
         release(d_pf_last_topk);
         prefill_kv_bytes = prefill_mask_bytes = 0;
         prefill_cap_kv_len = prefill_cap_tokens = prefill_cap_q_tile = pf_work_q_cap = pf_p_cap = 0;
+        return true;
     }
 
     void destroy() {
@@ -4930,7 +4947,9 @@ OasisMetalStatus OasisMetalQsaMultiSlotPool::ensure_prefill_scratch(
     if (q.prefill_k.p == nullptr || q.d_pf_scores_scratch.p == nullptr ||
         n_tokens > q.prefill_cap_tokens || mask_q > q.prefill_cap_q_tile ||
         mask_q > q.pf_work_q_cap || kv_len > q.prefill_cap_kv_len || p_cap > q.pf_p_cap) {
-        q.release_prefill_scratch();
+        if (!q.release_prefill_scratch()) {
+            return OasisMetalStatus::METAL_ERROR;
+        }
         const size_t kv_bytes   = static_cast<size_t>(q.cfg.n_head_kv) * static_cast<size_t>(kv_len) *
                                   static_cast<size_t>(q.cfg.head_dim) * 2u;
         const size_t mask_bytes = static_cast<size_t>(mask_q) * static_cast<size_t>(kv_len) * 2u;
@@ -4973,8 +4992,9 @@ OasisMetalStatus OasisMetalQsaMultiSlotPool::ensure_prefill_scratch(
     return OasisMetalStatus::OK;
 }
 
-void OasisMetalQsaMultiSlotPool::release_prefill_scratch() {
-    if (impl_ && impl_->initialized) impl_->release_prefill_scratch();
+bool OasisMetalQsaMultiSlotPool::release_prefill_scratch() {
+    if (!impl_ || !impl_->initialized) return true;
+    return impl_->release_prefill_scratch();
 }
 
 // ---------------------------------------------------------------------------

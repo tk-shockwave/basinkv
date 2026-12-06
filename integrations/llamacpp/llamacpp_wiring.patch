@@ -195,10 +195,10 @@ index ff567c0..649531f 100644
      include/ggml-rpc.h
 diff --git a/ggml/include/ggml-oasiskv.h b/ggml/include/ggml-oasiskv.h
 new file mode 100644
-index 0000000..416ea31
+index 0000000..8122385
 --- /dev/null
 +++ b/ggml/include/ggml-oasiskv.h
-@@ -0,0 +1,277 @@
+@@ -0,0 +1,278 @@
 +#pragma once
 +
 +// ============================================================================
@@ -226,7 +226,7 @@ index 0000000..416ea31
 +#define GGML_OASISKV_CUSTOM_MAGIC      0x4F415349  // 'OASI'
 +#define GGML_OASISKV_MAX_BATCH_SLOTS   256         // matches LLAMA_MAX_SEQ
 +#define GGML_OASISKV_MAX_VERIFY_TOKENS 32          // max K = 1 + n_draft tokens per sequence on sparse verify path
-+#define GGML_OASISKV_API_VERSION       12u         // bump on any ggml_oasiskv_api / struct layout change
++#define GGML_OASISKV_API_VERSION       13u         // bump on any ggml_oasiskv_api / struct layout change
 +
 +#define GGML_OASISKV_CAP_QSA           (1u << 0)   // backend supports native k-pool QSA mode (Path 2b)
 +#define GGML_OASISKV_CAP_QSA_KV_ROWS   (1u << 1)   // backend supports compact per-8-query kv_rows FA handoff
@@ -390,8 +390,9 @@ index 0000000..416ea31
 +        void ** out_mask, size_t * out_cap_bytes,
 +        char * err_buf, size_t err_buf_size);
 +
-+    // Release the shared 1-layer GPU prefill scratch pair and mask buffer.
-+    void (* pool_release_prefill_scratch)(void * pool);
++    // Release the shared 1-layer GPU prefill scratch pair and mask buffer (returns false if
++    // synchronization or deallocation fails, preserving backend allocations on sync failure).
++    bool (* pool_release_prefill_scratch)(void * pool, char * err_buf, size_t err_buf_size);
 +
 +    // Lazily allocate the shared 1-layer GPU decode gather scratch for non-contiguous active slots.
 +    bool (* pool_ensure_decode_gather)(
@@ -881,10 +882,10 @@ index fbac41f..7024c82 100644
  
 diff --git a/ggml/src/ggml-cuda/oasiskv.cu b/ggml/src/ggml-cuda/oasiskv.cu
 new file mode 100644
-index 0000000..6db7645
+index 0000000..660232f
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/oasiskv.cu
-@@ -0,0 +1,1439 @@
+@@ -0,0 +1,1441 @@
 +#include "oasiskv.cuh"
 +#include "oasiskv_ggml.h"
 +#include "ggml-impl.h"
@@ -1321,16 +1322,18 @@ index 0000000..6db7645
 +    return true;
 +}
 +
-+static void api_pool_release_prefill_scratch(void * pool_ptr) {
++static bool api_pool_release_prefill_scratch(void * pool_ptr, char * err_buf, size_t err_buf_size) {
 +    if (!pool_ptr) {
-+        return;
++        return true;
 +    }
 +    auto * handle = static_cast<OasisCudaPoolHandle *>(pool_ptr);
-+    if (handle->is_qsa) {
-+        handle->qsa_pool->release_prefill_scratch(nullptr);
-+    } else {
-+        handle->std_pool->release_prefill_scratch(nullptr);
++    const bool ok = handle->is_qsa
++        ? handle->qsa_pool->release_prefill_scratch(nullptr)
++        : handle->std_pool->release_prefill_scratch(nullptr);
++    if (!ok) {
++        copy_err(err_buf, err_buf_size, handle->last_error());
 +    }
++    return ok;
 +}
 +
 +static bool api_pool_ensure_decode_gather(
@@ -2905,10 +2908,10 @@ index 0000000..d068ebb
 +#endif
 diff --git a/ggml/src/ggml-metal/oasiskv.mm b/ggml/src/ggml-metal/oasiskv.mm
 new file mode 100644
-index 0000000..5ec49b8
+index 0000000..777c38f
 --- /dev/null
 +++ b/ggml/src/ggml-metal/oasiskv.mm
-@@ -0,0 +1,1563 @@
+@@ -0,0 +1,1566 @@
 +// ============================================================================
 +// OasisKV API v11 bridge for ggml-metal (Apple Silicon, unified memory)
 +// ============================================================================
@@ -3651,20 +3654,23 @@ index 0000000..5ec49b8
 +    return true;
 +}
 +
-+void api_pool_release_prefill_scratch(void * pool_ptr) {
++bool api_pool_release_prefill_scratch(void * pool_ptr, char * err_buf, size_t err_buf_size) {
 +    if (!pool_ptr) {
-+        return;
++        return true;
 +    }
 +    std::string err;
 +    if (!fence_wait(pool_ptr, err)) {
-+        GGML_LOG_WARN("%s: %s\n", __func__, err.c_str());
++        copy_err(err_buf, err_buf_size, err);
++        return false;
 +    }
 +    auto * handle = static_cast<OasisMetalPoolHandle *>(pool_ptr);
-+    if (handle->is_qsa) {
-+        handle->qsa_pool->release_prefill_scratch();
-+    } else {
-+        handle->std_pool->release_prefill_scratch();
++    const bool ok = handle->is_qsa
++        ? handle->qsa_pool->release_prefill_scratch()
++        : handle->std_pool->release_prefill_scratch();
++    if (!ok) {
++        copy_err(err_buf, err_buf_size, handle->last_error());
 +    }
++    return ok;
 +}
 +
 +bool api_pool_ensure_decode_gather(
@@ -5589,7 +5595,7 @@ index 65aba2a..a3e4370 100644
      llama_memory_status  get_status() const override;
      const llama_ubatch & get_ubatch() const override;
 diff --git a/src/llama-kv-cache.cpp b/src/llama-kv-cache.cpp
-index 80742ed..4b0b197 100644
+index 80742ed..e8b2ba8 100644
 --- a/src/llama-kv-cache.cpp
 +++ b/src/llama-kv-cache.cpp
 @@ -80,7 +80,8 @@ llama_kv_cache::llama_kv_cache(
@@ -5675,7 +5681,7 @@ index 80742ed..4b0b197 100644
 +            const char * dev_name = ggml_backend_dev_name(dev);
 +            const ggml_oasiskv_api * api = get_api();
 +            if (!api || api->version != GGML_OASISKV_API_VERSION ||
-+                !api->pool_ensure_prefill_mask ||
++                !api->pool_ensure_prefill_mask || !api->pool_release_prefill_scratch ||
 +                !api->pool_ensure_verify_scratch || !api->pool_release_verify_scratch) {
 +                throw std::runtime_error(format(
 +                    "OasisKV backend API version mismatch on %s (libllama expects v%u, backend provides v%u)",
@@ -6131,7 +6137,7 @@ index 80742ed..4b0b197 100644
      for (uint32_t il = 0; il < n_layer; il++) {
          if (!hparams.has_kv(il)) {
              LLAMA_LOG_DEBUG("%s: layer %3d: does not have KV cache\n", __func__, il);
-@@ -373,6 +896,226 @@ llama_kv_cache::llama_kv_cache(
+@@ -373,6 +896,245 @@ llama_kv_cache::llama_kv_cache(
      debug = LLAMA_KV_CACHE_DEBUG ? atoi(LLAMA_KV_CACHE_DEBUG) : 0;
  }
  
@@ -6159,11 +6165,50 @@ index 80742ed..4b0b197 100644
 +    }
 +}
 +
++bool llama_kv_cache::oasis_release_pool_prefill_scratch(oasis_dev_pool * dp) const {
++    if (!dp || dp->no_alloc) {
++        return true;
++    }
++    bool ok = true;
++    if (dp->pool && dp->api) {
++        char err_buf[512] = {};
++        if (!dp->api->pool_release_prefill_scratch(dp->pool, err_buf, sizeof(err_buf))) {
++            LLAMA_LOG_ERROR("%s: OasisKV pool_release_prefill_scratch(%s) failed: %s\n",
++                    __func__, dp->dev_name.c_str(), err_buf);
++            ok = false;
++        }
++    }
++    // Always drop non-owning host wrappers and cached capacities so a partial backend free
++    // can never leave a subsequent prefill reusing a freed device pointer; track unresolved
++    // backend allocations via scratch_release_dirty + oasis_pf_release_pending for retry.
++    dp->scratch_k_buf.reset();
++    dp->scratch_v_buf.reset();
++    dp->scratch_mask_buf.reset();
++    dp->scratch_kv_rows_buf.reset();
++    dp->scratch_k_ptr         = nullptr;
++    dp->scratch_v_ptr         = nullptr;
++    dp->scratch_mask_ptr      = nullptr;
++    dp->scratch_kv_rows_ptr   = nullptr;
++    dp->qsa_pf_kv_rows_cols   = 0;
++    dp->scratch_cap_tokens    = 0;
++    dp->scratch_mask_bytes    = 0;
++    dp->qsa_pf_cap_tokens     = 0;
++    dp->qsa_pf_cap_q_tile     = 0;
++    dp->qsa_pf_cap_kv_len     = 0;
++    dp->qsa_pf_p_cap          = 0;
++    dp->scratch_release_dirty = !ok;
++    if (!ok) {
++        oasis_pf_release_pending = true;
++    }
++    return ok;
++}
++
 +bool llama_kv_cache::oasis_reset_all() {
 +    if (!oasis_enabled) {
 +        return true;
 +    }
 +    bool ok = true;
++    bool all_scratch_released = true;
 +    for (auto & dp : oasis_pools) {
 +        if (dp) {
 +            if (dp->pool && dp->api) {
@@ -6173,26 +6218,19 @@ index 80742ed..4b0b197 100644
 +                    ok = false;
 +                }
 +            }
-+            dp->scratch_k_buf.reset();
-+            dp->scratch_v_buf.reset();
-+            dp->scratch_mask_buf.reset();
-+            dp->scratch_kv_rows_buf.reset();
-+            dp->scratch_k_ptr       = nullptr;
-+            dp->scratch_v_ptr       = nullptr;
-+            dp->scratch_mask_ptr    = nullptr;
-+            dp->scratch_kv_rows_ptr = nullptr;
-+            dp->qsa_pf_kv_rows_cols = 0;
-+            dp->scratch_cap_tokens  = 0;
-+            dp->scratch_mask_bytes  = 0;
-+            dp->qsa_pf_cap_tokens   = 0;
-+            dp->qsa_pf_cap_q_tile   = 0;
-+            dp->qsa_pf_cap_kv_len   = 0;
-+            dp->qsa_pf_p_cap        = 0;
++            if (!oasis_release_pool_prefill_scratch(dp.get())) {
++                all_scratch_released = false;
++                ok = false;
++            }
 +        }
 +    }
 +    std::fill(oasis_slot_poisoned.begin(), oasis_slot_poisoned.end(), ok ? 0 : 1);
 +    std::fill(oasis_slot_needs_prime.begin(), oasis_slot_needs_prime.end(), 0);
 +    oasis_ubatch_has_more = false;
++    oasis_pf_last_out     = false;
++    if (all_scratch_released) {
++        oasis_pf_release_pending = false;
++    }
 +    return ok;
 +}
 +
@@ -6205,6 +6243,7 @@ index 80742ed..4b0b197 100644
 +        return false;
 +    }
 +    bool ok = true;
++    bool all_scratch_released = true;
 +    for (auto & dp : oasis_pools) {
 +        if (dp) {
 +            if (dp->pool && dp->api) {
@@ -6215,21 +6254,10 @@ index 80742ed..4b0b197 100644
 +                    ok = false;
 +                }
 +            }
-+            dp->scratch_k_buf.reset();
-+            dp->scratch_v_buf.reset();
-+            dp->scratch_mask_buf.reset();
-+            dp->scratch_kv_rows_buf.reset();
-+            dp->scratch_k_ptr       = nullptr;
-+            dp->scratch_v_ptr       = nullptr;
-+            dp->scratch_mask_ptr    = nullptr;
-+            dp->scratch_kv_rows_ptr = nullptr;
-+            dp->qsa_pf_kv_rows_cols = 0;
-+            dp->scratch_cap_tokens  = 0;
-+            dp->scratch_mask_bytes  = 0;
-+            dp->qsa_pf_cap_tokens   = 0;
-+            dp->qsa_pf_cap_q_tile   = 0;
-+            dp->qsa_pf_cap_kv_len   = 0;
-+            dp->qsa_pf_p_cap        = 0;
++            if (!oasis_release_pool_prefill_scratch(dp.get())) {
++                all_scratch_released = false;
++                ok = false;
++            }
 +        }
 +    }
 +    if ((size_t) slot_id < oasis_slot_poisoned.size()) {
@@ -6239,6 +6267,10 @@ index 80742ed..4b0b197 100644
 +        oasis_slot_needs_prime[slot_id] = 0;
 +    }
 +    oasis_ubatch_has_more = false;
++    oasis_pf_last_out     = false;
++    if (all_scratch_released) {
++        oasis_pf_release_pending = false;
++    }
 +    return ok;
 +}
 +
@@ -6258,6 +6290,8 @@ index 80742ed..4b0b197 100644
 +        return false;
 +    }
 +    bool ok = true;
++    bool used_slow = false;
++    bool all_scratch_released = true;
 +    for (auto & dp : oasis_pools) {
 +        if (dp) {
 +            // Only use the async zero-sync fast path when no prefill scratch wrappers are alive,
@@ -6265,6 +6299,7 @@ index 80742ed..4b0b197 100644
 +            const bool can_fast =
 +                dp->pool && dp->api && dp->api->pool_truncate_slot_fast &&
 +                old_seq_len > new_seq_len &&
++                !dp->scratch_release_dirty &&
 +                !dp->scratch_k_buf && !dp->scratch_v_buf && !dp->scratch_mask_buf && !dp->scratch_kv_rows_buf;
 +            if (can_fast) {
 +                char err_buf[512] = {};
@@ -6274,6 +6309,7 @@ index 80742ed..4b0b197 100644
 +                    ok = false;
 +                }
 +            } else {
++                used_slow = true;
 +                if (dp->pool && dp->api) {
 +                    char err_buf[512] = {};
 +                    if (!dp->api->pool_truncate_slot(dp->pool, slot_id, new_seq_len, err_buf, sizeof(err_buf))) {
@@ -6282,19 +6318,15 @@ index 80742ed..4b0b197 100644
 +                        ok = false;
 +                    }
 +                }
-+                dp->scratch_k_buf.reset();
-+                dp->scratch_v_buf.reset();
-+                dp->scratch_mask_buf.reset();
-+                dp->scratch_kv_rows_buf.reset();
-+                dp->scratch_k_ptr       = nullptr;
-+                dp->scratch_v_ptr       = nullptr;
-+                dp->scratch_mask_ptr    = nullptr;
-+                dp->scratch_kv_rows_ptr = nullptr;
-+                dp->qsa_pf_kv_rows_cols = 0;
-+                dp->scratch_cap_tokens  = 0;
-+                dp->scratch_mask_bytes  = 0;
++                if (!oasis_release_pool_prefill_scratch(dp.get())) {
++                    all_scratch_released = false;
++                    ok = false;
++                }
 +            }
 +        }
++    }
++    if (used_slow && all_scratch_released) {
++        oasis_pf_release_pending = false;
 +    }
 +    if (!ok && (size_t) slot_id < oasis_slot_poisoned.size()) {
 +        oasis_slot_poisoned[slot_id] = 1;
@@ -6316,6 +6348,7 @@ index 80742ed..4b0b197 100644
 +        return false;
 +    }
 +    bool ok = true;
++    bool all_scratch_released = true;
 +    for (auto & dp : oasis_pools) {
 +        if (dp) {
 +            if (dp->pool && dp->api) {
@@ -6326,22 +6359,14 @@ index 80742ed..4b0b197 100644
 +                    ok = false;
 +                }
 +            }
-+            dp->scratch_k_buf.reset();
-+            dp->scratch_v_buf.reset();
-+            dp->scratch_mask_buf.reset();
-+            dp->scratch_kv_rows_buf.reset();
-+            dp->scratch_k_ptr       = nullptr;
-+            dp->scratch_v_ptr       = nullptr;
-+            dp->scratch_mask_ptr    = nullptr;
-+            dp->scratch_kv_rows_ptr = nullptr;
-+            dp->qsa_pf_kv_rows_cols = 0;
-+            dp->scratch_cap_tokens  = 0;
-+            dp->scratch_mask_bytes  = 0;
-+            dp->qsa_pf_cap_tokens   = 0;
-+            dp->qsa_pf_cap_q_tile   = 0;
-+            dp->qsa_pf_cap_kv_len   = 0;
-+            dp->qsa_pf_p_cap        = 0;
++            if (!oasis_release_pool_prefill_scratch(dp.get())) {
++                all_scratch_released = false;
++                ok = false;
++            }
 +        }
++    }
++    if (all_scratch_released) {
++        oasis_pf_release_pending = false;
 +    }
 +    if ((size_t) dst_slot < oasis_slot_poisoned.size()) {
 +        oasis_slot_poisoned[dst_slot] = ok ? 0 : 1;
@@ -6358,7 +6383,7 @@ index 80742ed..4b0b197 100644
  void llama_kv_cache::init_rotation(const char * name_tag) {
      if (!(n_rot_k || n_rot_v) || layers.empty()) {
          return;
-@@ -427,6 +1170,12 @@ void llama_kv_cache::clear(bool data) {
+@@ -427,6 +1189,12 @@ void llama_kv_cache::clear(bool data) {
          v_heads[s] = 0;
      }
  
@@ -6371,7 +6396,7 @@ index 80742ed..4b0b197 100644
      if (data) {
          for (auto & [_, buf] : ctxs_bufs) {
              ggml_backend_buffer_clear(buf.get(), 0);
-@@ -451,6 +1200,122 @@ bool llama_kv_cache::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1) {
+@@ -451,6 +1219,122 @@ bool llama_kv_cache::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1) {
          p1 = std::numeric_limits<llama_pos>::max();
      }
  
@@ -6494,7 +6519,7 @@ index 80742ed..4b0b197 100644
      if (seq_id >= 0) {
          auto & cells = v_cells[seq_to_stream[seq_id]];
          auto & head  = v_heads[seq_to_stream[seq_id]];
-@@ -503,6 +1368,72 @@ void llama_kv_cache::seq_cp(llama_seq_id seq_id_src, llama_seq_id seq_id_dst, ll
+@@ -503,6 +1387,72 @@ void llama_kv_cache::seq_cp(llama_seq_id seq_id_src, llama_seq_id seq_id_dst, ll
      const auto s0 = seq_to_stream[seq_id_src];
      const auto s1 = seq_to_stream[seq_id_dst];
  
@@ -6567,7 +6592,7 @@ index 80742ed..4b0b197 100644
      if (s0 == s1) {
          // since both sequences are in the same stream, no data copy is necessary
          // we just have to update the cells meta data
-@@ -591,6 +1522,21 @@ void llama_kv_cache::seq_keep(llama_seq_id seq_id) {
+@@ -591,6 +1541,21 @@ void llama_kv_cache::seq_keep(llama_seq_id seq_id) {
  
      GGML_ASSERT(seq_id >= 0 && (size_t) seq_id < seq_to_stream.size());
  
@@ -6589,7 +6614,7 @@ index 80742ed..4b0b197 100644
      auto & cells = v_cells[seq_to_stream[seq_id]];
      auto & head  = v_heads[seq_to_stream[seq_id]];
  
-@@ -726,6 +1672,21 @@ llama_pos llama_kv_cache::seq_pos_max(llama_seq_id seq_id) const {
+@@ -726,6 +1691,21 @@ llama_pos llama_kv_cache::seq_pos_max(llama_seq_id seq_id) const {
  }
  
  std::map<ggml_backend_buffer_type_t, size_t> llama_kv_cache::memory_breakdown() const {
@@ -6611,27 +6636,30 @@ index 80742ed..4b0b197 100644
      auto ret = ctxs_bufs.memory_breakdown();
  
      for (const auto & [buft, size] : attn_rot_bufs.memory_breakdown()) {
-@@ -740,22 +1701,38 @@ llama_memory_context_ptr llama_kv_cache::init_batch(
+@@ -740,22 +1720,38 @@ llama_memory_context_ptr llama_kv_cache::init_batch(
              uint32_t n_ubatch,
              bool embd_all) {
      do {
 -        balloc.split_reset();
 -
-+        if (oasis_enabled) {
-+            set_oasis_batch_allow_verify(!embd_all);
-+            if (!validate_oasis_batch(balloc.get_batch())) {
-+                break;
-+            }
-+        }
-         std::vector<llama_ubatch> ubatches;
+-        std::vector<llama_ubatch> ubatches;
 -        while (true) {
 -            auto ubatch = n_stream == 1 ? balloc.split_simple(n_ubatch) : embd_all ? balloc.split_seq(n_ubatch) : balloc.split_equal(n_ubatch, true, 0);
 -
 -            if (ubatch.n_tokens == 0) {
-+        if (oasis_enabled && n_seq_max > 1) {
-+            if (!split_oasis_ubatches(balloc, n_ubatch, ubatches, /*n_rs_tail =*/ 0, /*allow_verify =*/ !embd_all)) {
++        if (oasis_enabled) {
++            set_oasis_batch_allow_verify(!embd_all);
++            if (!validate_oasis_batch(balloc.get_batch())) {
                  break;
              }
+-
+-            ubatches.push_back(std::move(ubatch)); // NOLINT
+         }
++        std::vector<llama_ubatch> ubatches;
++        if (oasis_enabled && n_seq_max > 1) {
++            if (!split_oasis_ubatches(balloc, n_ubatch, ubatches, /*n_rs_tail =*/ 0, /*allow_verify =*/ !embd_all)) {
++                break;
++            }
 +        } else {
 +            if (oasis_enabled && is_oasis_slot_poisoned(0)) {
 +                LLAMA_LOG_ERROR("%s: OasisKV slot 0 is poisoned after an earlier backend failure; clear or reset the cache before reuse\n", __func__);
@@ -6639,14 +6667,12 @@ index 80742ed..4b0b197 100644
 +            }
 +            balloc.split_reset();
  
--            ubatches.push_back(std::move(ubatch)); // NOLINT
--        }
-+            while (true) {
-+                auto ubatch = n_stream == 1 ? balloc.split_simple(n_ubatch) : embd_all ? balloc.split_seq(n_ubatch) : balloc.split_equal(n_ubatch, true, 0);
- 
 -        if (balloc.get_n_used() < balloc.get_n_tokens()) {
 -            // failed to find a suitable split
 -            break;
++            while (true) {
++                auto ubatch = n_stream == 1 ? balloc.split_simple(n_ubatch) : embd_all ? balloc.split_seq(n_ubatch) : balloc.split_equal(n_ubatch, true, 0);
++
 +                if (ubatch.n_tokens == 0) {
 +                    break;
 +                }
@@ -6661,11 +6687,10 @@ index 80742ed..4b0b197 100644
          }
  
          auto sinfos = prepare(ubatches);
-@@ -783,7 +1760,73 @@ llama_memory_context_ptr llama_kv_cache::init_update(llama_context * lctx, bool
+@@ -783,6 +1779,72 @@ llama_memory_context_ptr llama_kv_cache::init_update(llama_context * lctx, bool
  }
  
  llama_kv_cache::slot_info_vec_t llama_kv_cache::prepare(const std::vector<llama_ubatch> & ubatches) {
--    llama_kv_cache::slot_info_vec_t res;
 +    if (oasis_enabled) {
 +        int32_t max_seq_len = INT32_MAX - 255;
 +        for (const auto & dp : oasis_pools) {
@@ -6732,11 +6757,10 @@ index 80742ed..4b0b197 100644
 +        }
 +    }
 +
-+    llama_kv_cache::slot_info_vec_t res;
+     llama_kv_cache::slot_info_vec_t res;
  
      struct state_t {
-         slot_info sinfo; // slot info for the ubatch
-@@ -1242,6 +2273,9 @@ void llama_kv_cache::apply_ubatch(const slot_info & sinfo, const llama_ubatch &
+@@ -1242,6 +2304,9 @@ void llama_kv_cache::apply_ubatch(const slot_info & sinfo, const llama_ubatch &
  }
  
  bool llama_kv_cache::get_can_shift() const {
@@ -6746,7 +6770,7 @@ index 80742ed..4b0b197 100644
      // Step35 uses per-layer RoPE dims; K-shift assumes a single global n_rot.
      if (model.arch == LLM_ARCH_STEP35) {
          return false;
-@@ -1314,6 +2348,10 @@ uint32_t llama_kv_cache::get_stream(llama_seq_id seq_id) const {
+@@ -1314,6 +2379,10 @@ uint32_t llama_kv_cache::get_stream(llama_seq_id seq_id) const {
  }
  
  uint32_t llama_kv_cache::get_n_kv(const slot_info & sinfo) const {
@@ -6757,7 +6781,7 @@ index 80742ed..4b0b197 100644
      uint32_t result = 0;
  
      // pad the n_kv value so that the graph remains constant across batches and can be reused
-@@ -1393,6 +2431,9 @@ static std::vector<llama_kv_rows_slice> get_kv_rows_slices(const llama_ubatch &
+@@ -1393,6 +2462,9 @@ static std::vector<llama_kv_rows_slice> get_kv_rows_slices(const llama_ubatch &
  }
  
  uint32_t llama_kv_cache::get_n_kv_rows(const llama_ubatch & ubatch) const {
@@ -6767,17 +6791,12 @@ index 80742ed..4b0b197 100644
      if (n_stream != 1) {
          return 0;
      }
-@@ -1547,42 +2588,1671 @@ ggml_tensor * llama_kv_cache::cpy_v(ggml_context * ctx, ggml_tensor * v_cur, ggm
+@@ -1551,38 +2623,1672 @@ ggml_tensor * llama_kv_cache::cpy_v(ggml_context * ctx, ggml_tensor * v_cur, ggm
+     if (!v_trans) {
+         v_cur = ggml_view_2d(ctx, v_cur, n_embd_gqa, n_tokens, v_cur->nb[2], 0);
  
-     const int64_t n_stream = v->ne[2];
- 
--    // take this branch when FA is enabled (the V cache is not transposed)
--    if (!v_trans) {
--        v_cur = ggml_view_2d(ctx, v_cur, n_embd_gqa, n_tokens, v_cur->nb[2], 0);
-+    // take this branch when FA is enabled (the V cache is not transposed)
-+    if (!v_trans) {
-+        v_cur = ggml_view_2d(ctx, v_cur, n_embd_gqa, n_tokens, v_cur->nb[2], 0);
-+
+-        if (n_stream > 1) {
+-            const int64_t kv_size = get_size();
 +        if (n_stream > 1) {
 +            const int64_t kv_size = get_size();
 +
@@ -7394,14 +7413,14 @@ index 80742ed..4b0b197 100644
 +                    oasis_step.slot_id));
 +        }
 +        oasis_step.n_decode_slots = 0;
-+        oasis_qsa_pf_last_out =
++        oasis_pf_last_out =
 +            ubatch->output != nullptr &&
 +            ubatch->n_tokens > 0 &&
 +            ubatch->output[ubatch->n_tokens - 1] != 0;
 +        const bool wants_prime =
 +            !oasis_ubatch_has_more &&
 +            oasis_batch_allow_verify &&
-+            oasis_qsa_pf_last_out;
++            oasis_pf_last_out;
 +        oasis_step.is_final_prefill_chunk = wants_prime;
 +    }
 +}
@@ -7410,57 +7429,43 @@ index 80742ed..4b0b197 100644
 +    if (!oasis_enabled) {
 +        return;
 +    }
-+    if (oasis_qsa_enabled) {
-+        // Final prompt chunk committed (no more ubatches of this sequence in the batch and it requests
-+        // its last token's output, i.e. the prompt is done): the QSA prefill scratch is dead weight for
-+        // decode/MTP. The free is deferred to the next ubatch's apply() so back-to-back prompt chunks
-+        // (llama-bench, chunked n_batch prompts) and mid-prompt slots in multi-slot serving never thrash.
-+        if (oasis_step.n_decode_slots == 0 && !oasis_ubatch_has_more && oasis_qsa_pf_last_out) {
-+            oasis_qsa_pf_release_pending = true;
-+        }
-+        oasis_qsa_pf_last_out = false;
-+        return;
++    // Final prompt chunk committed (no more ubatches of this sequence in the batch and it requests
++    // its last token's output, i.e. the prompt is done): prefill scratch (standard K/V + causal mask
++    // or QSA page cache + tile mask + kv_rows) is dead weight during decode/MTP. Defer the free to
++    // the next ubatch's apply() so back-to-back prompt chunks (llama-bench, chunked n_batch prompts)
++    // and mid-prompt slots in multi-slot serving never thrash.
++    if (oasis_step.n_decode_slots == 0 && !oasis_ubatch_has_more && oasis_pf_last_out) {
++        oasis_pf_release_pending = true;
 +    }
-+    if (oasis_step.n_decode_slots == 0 &&
++    oasis_pf_last_out = false;
++    if (!oasis_qsa_enabled &&
++        oasis_step.n_decode_slots == 0 &&
 +        oasis_step.slot_id >= 0 &&
 +        (size_t) oasis_step.slot_id < oasis_slot_needs_prime.size()) {
 +        oasis_slot_needs_prime[oasis_step.slot_id] = oasis_step.is_final_prefill_chunk ? 0 : 1;
 +    }
 +}
 +
-+void llama_kv_cache::oasis_qsa_release_prefill_scratch_before(const llama_ubatch & ubatch) const {
-+    if (!oasis_enabled || !oasis_qsa_enabled || !oasis_qsa_pf_release_pending || ubatch.n_tokens == 0) {
++void llama_kv_cache::oasis_release_prefill_scratch_before(const llama_ubatch & ubatch) const {
++    if (!oasis_enabled || !oasis_pf_release_pending || ubatch.n_tokens == 0) {
 +        return;
 +    }
 +    if (!is_oasis_decode_ubatch(ubatch) && !is_oasis_verify_ubatch(ubatch)) {
-+        // Another prefill chunk follows: keep (and reuse) the scratch; its own final chunk re-arms the release
-+        oasis_qsa_pf_release_pending = false;
++        // Another prefill chunk follows (e.g. another slot in multi-slot serving): keep and reuse
++        // the scratch without thrashing, leaving oasis_pf_release_pending armed until decode/verify.
 +        return;
 +    }
-+    oasis_qsa_pf_release_pending = false;
-+    // Decode/verify graphs (and their captured CUDA/HIP graphs) only reference the CLOCK hot slab and the
-+    // verify scratch; prefill graphs are never reused (can_reuse_oasis_graph), so no live graph aliases this
-+    // memory. The core fences the device before freeing; the next prefill re-allocates via ensure_prefill_scratch.
++    // Decode/verify graphs (and their captured CUDA/HIP graphs) only reference the hot slab and the
++    // verify scratch; prefill graphs are never reused (can_reuse_oasis_graph), so no live graph aliases
++    // this memory. The core fences the device before freeing; the next prefill re-allocates via ensure_prefill_scratch.
++    bool all_released = true;
 +    for (auto & dp : oasis_pools) {
-+        if (!dp || dp->no_alloc || (!dp->scratch_k_buf && !dp->scratch_kv_rows_buf)) {
-+            continue;
++        if (!oasis_release_pool_prefill_scratch(dp.get())) {
++            all_released = false;
 +        }
-+        if (dp->pool && dp->api) {
-+            dp->api->pool_release_prefill_scratch(dp->pool);
-+        }
-+        dp->scratch_k_buf.reset();
-+        dp->scratch_v_buf.reset();
-+        dp->scratch_mask_buf.reset();
-+        dp->scratch_kv_rows_buf.reset();
-+        dp->scratch_k_ptr       = nullptr;
-+        dp->scratch_v_ptr       = nullptr;
-+        dp->scratch_mask_ptr    = nullptr;
-+        dp->scratch_kv_rows_ptr = nullptr;
-+        dp->qsa_pf_kv_rows_cols = 0;
-+        dp->qsa_pf_cap_tokens   = 0;
-+        dp->qsa_pf_cap_q_tile   = 0;
-+        dp->qsa_pf_cap_kv_len   = 0;
-+        dp->qsa_pf_p_cap        = 0;
++    }
++    if (all_released) {
++        oasis_pf_release_pending = false;
 +    }
 +}
 +
@@ -7833,6 +7838,8 @@ index 80742ed..4b0b197 100644
 +                    dp->pool, (int32_t) total_kv_len,
 +                    &k_ptr, &v_ptr, &buf_bytes, &cap_tokens,
 +                    err_buf, sizeof(err_buf))) {
++                dp->scratch_release_dirty = true;
++                oasis_pf_release_pending  = true;
 +                throw std::runtime_error(format("OasisKV pool_ensure_prefill_scratch(%s, %lld) failed: %s",
 +                        dp->dev_name.c_str(), (long long) total_kv_len, err_buf));
 +            }
@@ -7842,6 +7849,8 @@ index 80742ed..4b0b197 100644
 +            if (!dp->scratch_k_buf || !dp->scratch_v_buf) {
 +                dp->scratch_k_buf.reset();
 +                dp->scratch_v_buf.reset();
++                dp->scratch_release_dirty = true;
++                oasis_pf_release_pending  = true;
 +                throw std::runtime_error("OasisKV: wrap_dev_ptr failed for prefill scratch");
 +            }
 +            dp->scratch_k_ptr      = k_ptr;
@@ -7901,11 +7910,15 @@ index 80742ed..4b0b197 100644
 +                    dp->pool, min_bytes,
 +                    &mask_ptr, &cap_bytes,
 +                    err_buf, sizeof(err_buf))) {
++                dp->scratch_release_dirty = true;
++                oasis_pf_release_pending  = true;
 +                throw std::runtime_error(format("OasisKV pool_ensure_prefill_mask(%s, %zu) failed: %s",
 +                        dp->dev_name.c_str(), min_bytes, err_buf));
 +            }
 +            dp->scratch_mask_buf.reset(dp->api->wrap_dev_ptr(dp->device_id, mask_ptr, cap_bytes));
 +            if (!dp->scratch_mask_buf) {
++                dp->scratch_release_dirty = true;
++                oasis_pf_release_pending  = true;
 +                throw std::runtime_error("OasisKV: wrap_dev_ptr failed for prefill mask");
 +            }
 +            dp->scratch_mask_ptr   = mask_ptr;
@@ -8209,9 +8222,7 @@ index 80742ed..4b0b197 100644
 +    *out_v    = vv;
 +    *out_mask = prep_m;
 +}
- 
--        if (n_stream > 1) {
--            const int64_t kv_size = get_size();
++
 +int32_t llama_kv_cache::get_oasis_qsa_q_tile(int32_t start_pos, int32_t n_tokens) const {
 +    if (!oasis_qsa_enabled) {
 +        return oasis_qsa_q_tile;
@@ -8264,6 +8275,8 @@ index 80742ed..4b0b197 100644
 +                    dp->pool, n_tokens, req_qt,
 +                    &k_ptr, &v_ptr, &m_ptr, &kv_bytes, &mask_bytes,
 +                    &out_kv_len, &out_p_cap, err_buf, sizeof(err_buf))) {
++                dp->scratch_release_dirty = true;
++                oasis_pf_release_pending  = true;
 +                throw std::runtime_error(format("OasisKV pool_ensure_qsa_prefill_scratch(%s, n=%d, qt=%d) failed: %s",
 +                        dp->dev_name.c_str(), n_tokens, req_qt, err_buf));
 +            }
@@ -8271,6 +8284,11 @@ index 80742ed..4b0b197 100644
 +            dp->scratch_v_buf.reset(dp->api->wrap_dev_ptr(dp->device_id, v_ptr, kv_bytes));
 +            dp->scratch_mask_buf.reset(dp->api->wrap_dev_ptr(dp->device_id, m_ptr, mask_bytes));
 +            if (!dp->scratch_k_buf || !dp->scratch_v_buf || !dp->scratch_mask_buf) {
++                dp->scratch_k_buf.reset();
++                dp->scratch_v_buf.reset();
++                dp->scratch_mask_buf.reset();
++                dp->scratch_release_dirty = true;
++                oasis_pf_release_pending  = true;
 +                throw std::runtime_error("OasisKV QSA: wrap_dev_ptr failed for prefill scratch");
 +            }
 +            dp->scratch_k_ptr     = k_ptr;
@@ -8288,12 +8306,16 @@ index 80742ed..4b0b197 100644
 +                int32_t kvr_cols = 0;
 +                if (!dp->api->pool_ensure_qsa_prefill_kv_rows(
 +                        dp->pool, req_qt, &kvr_ptr, &kvr_bytes, &kvr_cols, err_buf, sizeof(err_buf))) {
++                    dp->scratch_release_dirty = true;
++                    oasis_pf_release_pending  = true;
 +                    throw std::runtime_error(format("OasisKV pool_ensure_qsa_prefill_kv_rows(%s, qt=%d) failed: %s",
 +                            dp->dev_name.c_str(), req_qt, err_buf));
 +                }
 +                if (kvr_ptr && kvr_bytes > 0 && kvr_cols > 0) {
 +                    dp->scratch_kv_rows_buf.reset(dp->api->wrap_dev_ptr(dp->device_id, kvr_ptr, kvr_bytes));
 +                    if (!dp->scratch_kv_rows_buf) {
++                        dp->scratch_release_dirty = true;
++                        oasis_pf_release_pending  = true;
 +                        throw std::runtime_error("OasisKV QSA: wrap_dev_ptr failed for prefill kv_rows scratch");
 +                    }
 +                    dp->scratch_kv_rows_ptr = kvr_ptr;
@@ -8462,7 +8484,7 @@ index 80742ed..4b0b197 100644
  }
  
  ggml_tensor * llama_kv_cache::build_input_k_idxs(ggml_context * ctx, const llama_ubatch & ubatch) const {
-@@ -2374,6 +5044,11 @@ void llama_kv_cache::state_write(llama_io_write_i & io, llama_seq_id seq_id, lla
+@@ -2374,6 +5080,11 @@ void llama_kv_cache::state_write(llama_io_write_i & io, llama_seq_id seq_id, lla
          return;
      }
  
@@ -8474,7 +8496,7 @@ index 80742ed..4b0b197 100644
      io.write(&n_stream, sizeof(n_stream));
  
      for (uint32_t s = 0; s < n_stream; ++s) {
-@@ -2432,7 +5107,7 @@ void llama_kv_cache::state_write(llama_io_write_i & io, llama_seq_id seq_id, lla
+@@ -2432,7 +5143,7 @@ void llama_kv_cache::state_write(llama_io_write_i & io, llama_seq_id seq_id, lla
          }
  
          state_write_meta(io, cr, seq_id);
@@ -8483,7 +8505,7 @@ index 80742ed..4b0b197 100644
      }
  }
  
-@@ -2455,6 +5130,11 @@ const slot_info_vec_t *   sinfos_in) {
+@@ -2455,6 +5166,11 @@ const slot_info_vec_t *   sinfos_in) {
          return;
      }
  
@@ -8495,7 +8517,7 @@ index 80742ed..4b0b197 100644
      // TODO: fix incosistent handling of `seq_id < 0` and `seq_id == -1` in the codebase [TAG_LLAMA_SEQ_ID_NEG]
      GGML_ASSERT(seq_id == -1 || (seq_id >= 0 && (size_t) seq_id < seq_to_stream.size()));
  
-@@ -2466,50 +5146,69 @@ const slot_info_vec_t *   sinfos_in) {
+@@ -2466,50 +5182,69 @@ const slot_info_vec_t *   sinfos_in) {
          throw std::runtime_error("failed to restore kv cache: mirrored slot layout has the wrong stream count");
      }
  
@@ -8568,17 +8590,17 @@ index 80742ed..4b0b197 100644
 +            } catch (...) {
 +                res = false;
 +            }
- 
--        if (!res) {
--            state_clear(seq_id, strm, sinfo);
--            throw std::runtime_error("failed to restore kv cache");
++
 +            if (!res) {
 +                state_clear(seq_id, strm, sinfo);
 +                throw std::runtime_error("failed to restore kv cache");
 +            }
 +
 +            restored_any_stream = true;
-+
+ 
+-        if (!res) {
+-            state_clear(seq_id, strm, sinfo);
+-            throw std::runtime_error("failed to restore kv cache");
 +            if (sinfos_out) {
 +                (*sinfos_out)[s] = sinfo;
 +            }
@@ -8598,7 +8620,7 @@ index 80742ed..4b0b197 100644
          }
      }
  }
-@@ -2547,7 +5246,101 @@ void llama_kv_cache::state_write_meta(llama_io_write_i & io, const cell_ranges_t
+@@ -2547,7 +5282,101 @@ void llama_kv_cache::state_write_meta(llama_io_write_i & io, const cell_ranges_t
      }
  }
  
@@ -8701,7 +8723,7 @@ index 80742ed..4b0b197 100644
      const auto & cells = v_cells[cr.strm];
  
      const uint32_t v_trans = this->v_trans ? 1 : 0;
-@@ -2659,7 +5452,10 @@ bool llama_kv_cache::state_read_meta(llama_io_read_i & io, uint32_t strm, uint32
+@@ -2659,7 +5488,10 @@ bool llama_kv_cache::state_read_meta(llama_io_read_i & io, uint32_t strm, uint32
              return false;
          }
  
@@ -8713,7 +8735,7 @@ index 80742ed..4b0b197 100644
  
          llama_batch_allocr balloc(hparams.n_pos_per_embd());
  
-@@ -2685,6 +5481,11 @@ bool llama_kv_cache::state_read_meta(llama_io_read_i & io, uint32_t strm, uint32
+@@ -2685,6 +5517,11 @@ bool llama_kv_cache::state_read_meta(llama_io_read_i & io, uint32_t strm, uint32
                  return false;
              }
  
@@ -8725,7 +8747,7 @@ index 80742ed..4b0b197 100644
              if (has_cell_ext()) {
                  llama_kv_cell_ext ext;
                  io.read(&ext, sizeof(ext));
-@@ -2789,6 +5590,11 @@ bool llama_kv_cache::state_read_meta(llama_io_read_i & io, uint32_t strm, uint32
+@@ -2789,6 +5626,11 @@ bool llama_kv_cache::state_read_meta(llama_io_read_i & io, uint32_t strm, uint32
              io.read(&pos,      sizeof(pos));
              io.read(&n_seq_id, sizeof(n_seq_id));
  
@@ -8737,7 +8759,7 @@ index 80742ed..4b0b197 100644
              cells.pos_set(i, pos);
  
              if (has_cell_ext()) {
-@@ -2826,7 +5632,256 @@ bool llama_kv_cache::state_read_meta(llama_io_read_i & io, uint32_t strm, uint32
+@@ -2826,7 +5668,256 @@ bool llama_kv_cache::state_read_meta(llama_io_read_i & io, uint32_t strm, uint32
      return true;
  }
  
@@ -8882,21 +8904,18 @@ index 80742ed..4b0b197 100644
 +        };
 +
 +        auto commit_slot_blobs = [&](int32_t slot_id, const std::vector<std::vector<uint8_t>> & blobs) -> bool {
++            bool all_scratch_released = true;
 +            for (size_t pi = 0; pi < oasis_pools.size(); ++pi) {
 +                auto & dp  = oasis_pools[pi];
 +                const auto & buf = blobs[pi];
 +
-+                dp->scratch_k_buf.reset();
-+                dp->scratch_v_buf.reset();
-+                dp->scratch_mask_buf.reset();
-+                dp->scratch_kv_rows_buf.reset();
-+                dp->scratch_k_ptr       = nullptr;
-+                dp->scratch_v_ptr       = nullptr;
-+                dp->scratch_mask_ptr    = nullptr;
-+                dp->scratch_kv_rows_ptr = nullptr;
-+                dp->qsa_pf_kv_rows_cols = 0;
-+                dp->scratch_cap_tokens  = 0;
-+                dp->scratch_mask_bytes  = 0;
++                if (!oasis_release_pool_prefill_scratch(dp.get())) {
++                    all_scratch_released = false;
++                    if ((size_t) slot_id < oasis_slot_poisoned.size()) {
++                        oasis_slot_poisoned[slot_id] = 1;
++                    }
++                    return false;
++                }
 +
 +                char err_buf[512] = {};
 +                if (!dp->api->state_import_slot(dp->pool, slot_id, buf.data(), buf.size(), err_buf, sizeof(err_buf))) {
@@ -8907,6 +8926,9 @@ index 80742ed..4b0b197 100644
 +                    }
 +                    return false;
 +                }
++            }
++            if (all_scratch_released) {
++                oasis_pf_release_pending = false;
 +            }
 +            if ((size_t) slot_id < oasis_slot_poisoned.size()) {
 +                oasis_slot_poisoned[slot_id] = 0;
@@ -8995,7 +9017,7 @@ index 80742ed..4b0b197 100644
      auto & cells = v_cells[strm];
  
      // batch the scatter reads per contiguous run of destination indices
-@@ -3030,6 +6085,11 @@ void llama_kv_cache::state_clear(llama_seq_id seq_id, uint32_t strm, const slot_
+@@ -3030,6 +6121,11 @@ void llama_kv_cache::state_clear(llama_seq_id seq_id, uint32_t strm, const slot_
          clear(true);
          return;
      }
@@ -9007,7 +9029,7 @@ index 80742ed..4b0b197 100644
  
      seq_rm(seq_id, -1, -1);
  
-@@ -3109,11 +6169,17 @@ void llama_kv_cache::state_clear(llama_seq_id seq_id, uint32_t strm, const slot_
+@@ -3109,11 +6205,17 @@ void llama_kv_cache::state_clear(llama_seq_id seq_id, uint32_t strm, const slot_
  llama_kv_cache_context::llama_kv_cache_context(llama_memory_status status) : status(status) {}
  
  llama_kv_cache_context::llama_kv_cache_context(
@@ -9029,14 +9051,9 @@ index 80742ed..4b0b197 100644
  
      const uint32_t n_stream = kv->get_n_stream();
  
-@@ -3166,13 +6232,43 @@ bool llama_kv_cache_context::apply() {
+@@ -3166,6 +6268,29 @@ bool llama_kv_cache_context::apply() {
          return true;
      }
- 
-+    kv->oasis_qsa_release_prefill_scratch_before(ubatches[i_cur]);
-     kv->apply_ubatch(sinfos[i_cur], ubatches[i_cur]);
-     n_kv      = kv->get_n_kv(sinfos[i_cur]);
-     n_kv_rows = kv->get_n_kv_rows(ubatches[i_cur]);
  
 +    bool has_more = false;
 +    if (kv->is_oasis_enabled() && ubatches[i_cur].n_tokens > 0 &&
@@ -9060,7 +9077,11 @@ index 80742ed..4b0b197 100644
 +        }
 +    }
 +    kv->set_oasis_ubatch_has_more(has_more);
-+
++    kv->oasis_release_prefill_scratch_before(ubatches[i_cur]);
+     kv->apply_ubatch(sinfos[i_cur], ubatches[i_cur]);
+     n_kv      = kv->get_n_kv(sinfos[i_cur]);
+     n_kv_rows = kv->get_n_kv_rows(ubatches[i_cur]);
+@@ -3173,6 +6298,12 @@ bool llama_kv_cache_context::apply() {
      return true;
  }
  
@@ -9073,7 +9094,7 @@ index 80742ed..4b0b197 100644
  llama_memory_status llama_kv_cache_context::get_status() const {
      return status;
  }
-@@ -3223,6 +6319,150 @@ ggml_tensor * llama_kv_cache_context::cpy_v(ggml_context * ctx, ggml_tensor * v_
+@@ -3223,6 +6354,150 @@ ggml_tensor * llama_kv_cache_context::cpy_v(ggml_context * ctx, ggml_tensor * v_
      return kv->cpy_v(ctx, v_cur, v_idxs, il, sinfos[i_cur]);
  }
  
@@ -9225,7 +9246,7 @@ index 80742ed..4b0b197 100644
      return kv->build_input_k_idxs(ctx, ubatch);
  }
 diff --git a/src/llama-kv-cache.h b/src/llama-kv-cache.h
-index acff46e..05a531e 100644
+index acff46e..c669871 100644
 --- a/src/llama-kv-cache.h
 +++ b/src/llama-kv-cache.h
 @@ -4,7 +4,9 @@
@@ -9252,7 +9273,7 @@ index acff46e..05a531e 100644
  
      //
      // llama_memory_i
-@@ -214,6 +218,74 @@ public:
+@@ -214,6 +218,75 @@ public:
      ggml_tensor * cpy_k(ggml_context * ctx, ggml_tensor * k_cur, ggml_tensor * k_idxs, int32_t il, const slot_info & sinfo) const;
      ggml_tensor * cpy_v(ggml_context * ctx, ggml_tensor * v_cur, ggml_tensor * v_idxs, int32_t il, const slot_info & sinfo) const;
  
@@ -9278,9 +9299,10 @@ index acff46e..05a531e 100644
 +    int32_t get_oasis_ubatch_start_pos(const llama_ubatch & ubatch) const;
 +    void    set_oasis_ubatch_has_more(bool has_more) const { oasis_ubatch_has_more = has_more; }
 +    void    commit_oasis_step() const;
-+    // Native QSA: free the per-device prefill scratch (K/V page cache, tile mask, kv_rows, scores/top-k)
-+    // once a prompt's final chunk has committed and the next ubatch is a decode/MTP-verify step.
-+    void    oasis_qsa_release_prefill_scratch_before(const llama_ubatch & ubatch) const;
++    // Free per-device prefill scratch (standard K/V + causal mask; QSA K/V page cache, tile mask,
++    // kv_rows, scores/top-k) once a prompt's final chunk has committed and the next ubatch is a
++    // decode/MTP-verify step.
++    void    oasis_release_prefill_scratch_before(const llama_ubatch & ubatch) const;
 +
 +    ggml_tensor * get_oasis_hot_k(int32_t il) const;
 +    ggml_tensor * get_oasis_hot_v(int32_t il) const;
@@ -9327,7 +9349,7 @@ index acff46e..05a531e 100644
      //
      // preparation API
      //
-@@ -351,6 +423,172 @@ private:
+@@ -351,6 +424,175 @@ private:
      // model layer id -> KV cache layer id
      std::unordered_map<int32_t, int32_t> map_layer_ids;
  
@@ -9350,8 +9372,9 @@ index acff46e..05a531e 100644
 +        void                     * scratch_k_ptr      = nullptr;
 +        void                     * scratch_v_ptr      = nullptr;
 +        void                     * scratch_mask_ptr   = nullptr;
-+        int32_t                    scratch_cap_tokens = 0;
-+        size_t                     scratch_mask_bytes = 0;
++        int32_t                    scratch_cap_tokens    = 0;
++        size_t                     scratch_mask_bytes    = 0;
++        bool                       scratch_release_dirty = false;
 +        ggml_backend_buffer_ptr    gather_k_buf;
 +        ggml_backend_buffer_ptr    gather_v_buf;
 +        ggml_backend_buffer_ptr    gather_mask_buf;
@@ -9428,8 +9451,9 @@ index acff46e..05a531e 100644
 +            scratch_k_ptr      = nullptr;
 +            scratch_v_ptr      = nullptr;
 +            scratch_mask_ptr   = nullptr;
-+            scratch_cap_tokens = 0;
-+            scratch_mask_bytes = 0;
++            scratch_cap_tokens    = 0;
++            scratch_mask_bytes    = 0;
++            scratch_release_dirty = false;
 +            if (pool && api) {
 +                api->pool_sync_bg(pool);
 +                api->pool_destroy(pool);
@@ -9485,13 +9509,14 @@ index acff46e..05a531e 100644
 +    mutable std::vector<uint8_t>                       oasis_slot_poisoned;
 +    mutable std::vector<uint8_t>                       oasis_slot_needs_prime;
 +    mutable bool                                       oasis_ubatch_has_more = false;
-+    mutable bool                                       oasis_qsa_pf_last_out   = false; // current prefill ubatch outputs its last token
-+    mutable bool                                       oasis_qsa_pf_release_pending = false;
++    mutable bool                                       oasis_pf_last_out        = false; // current prefill ubatch outputs its last token
++    mutable bool                                       oasis_pf_release_pending = false;
 +    std::unordered_map<int32_t, std::unique_ptr<oasis_layer_info>> oasis_layers;
 +    std::vector<ggml_context_ptr>                      oasis_ctxs;
 +    std::vector<ggml_backend_buffer_ptr>               oasis_ext_bufs;
 +
 +    void erase_seq_cells(llama_seq_id seq_id);
++    bool oasis_release_pool_prefill_scratch(oasis_dev_pool * dp) const;
 +    bool oasis_reset_all();
 +    bool oasis_reset_slot(int32_t slot_id);
 +    bool oasis_truncate_slot(int32_t slot_id, int32_t new_seq_len, int32_t old_seq_len = -1);
@@ -9500,7 +9525,7 @@ index acff46e..05a531e 100644
      size_t total_size() const;
  
      size_t size_k_bytes() const;
-@@ -375,11 +613,11 @@ private:
+@@ -375,11 +617,11 @@ private:
      };
  
      void state_write_meta(llama_io_write_i & io, const cell_ranges_t & cr, llama_seq_id seq_id = -1) const;
@@ -9514,7 +9539,7 @@ index acff46e..05a531e 100644
  
      void state_clear(llama_seq_id seq_id, uint32_t strm, const slot_info & sinfo);
  };
-@@ -418,6 +656,7 @@ public:
+@@ -418,6 +660,7 @@ public:
  
      bool next()  override;
      bool apply() override;
@@ -9522,7 +9547,7 @@ index acff46e..05a531e 100644
  
      llama_memory_status  get_status() const override;
      const llama_ubatch & get_ubatch() const override;
-@@ -448,6 +687,63 @@ public:
+@@ -448,6 +691,63 @@ public:
      ggml_tensor * cpy_k(ggml_context * ctx, ggml_tensor * k_cur, ggml_tensor * k_idxs, int32_t il) const;
      ggml_tensor * cpy_v(ggml_context * ctx, ggml_tensor * v_cur, ggml_tensor * v_idxs, int32_t il) const;
  
@@ -9586,7 +9611,7 @@ index acff46e..05a531e 100644
      // create destination indices for each head of the current batch for where it would be written in the KV cache
      // the indices address the global KV cache (not per stream) - this is not relevant for the user of this API, but
      //   helps understand the implementation logic of cpy_k and cpy_v
-@@ -481,6 +777,7 @@ private:
+@@ -481,6 +781,7 @@ private:
      //
  
      bool do_shift = false;
