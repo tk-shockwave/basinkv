@@ -1,20 +1,43 @@
-"""Apply OasisKV wiring to an SGLang checkout (exact-anchor replacements; fails loudly on drift)."""
-import re, sys
-from pathlib import Path
+"""Apply OasisKV wiring to an SGLang checkout.
 
-# Usage: apply_wiring.py <sglang-checkout> [<oasiskv-sglang-src-dir>]
+All source checks, partial-wiring checks, exact-anchor edits, and destination-path
+validations run in memory before any file is written (zero writes on any preflight
+failure). Disk writes use per-file atomic ``os.replace`` (not a cross-file
+filesystem transaction).
+"""
+import argparse
+import os
+import stat
+import sys
+import tempfile
+from pathlib import Path
+from typing import Dict, List, Optional, Sequence, Tuple
+
+# Authoritative default SGLang checkout pin (v1.0.0); also verified against:
+# - main:  d0cf3831f4149171c499516f53b4c0cb53a912db
+# - qwen4: b69214f35e86050e9e7663fefb0836c2b630b323 (PR #55182)
+PINNED_COMMIT = "168f85b3a1d85935da845cef2dd7fdd777329db1"
+
+# Usage: apply_wiring.py [--check|--dry-run] <sglang-checkout> [<oasiskv-sglang-src-dir>]
 # The runtime modules live in src/oasiskv/integrations/sglang/. The files next to this script are
 # 5-line `OASISKV_REPO_SHIM` aliases, so a legacy `integrations/sglang` argument (or none) is
 # resolved to the real sources; copying a shim into SGLang would break the server.
 _REAL_SRC = Path(__file__).resolve().parents[2] / "src/oasiskv/integrations/sglang"
+_MODULE_FILES = (
+    "oasiskv_memory_pool.py",
+    "oasiskv_draft_ring.py",
+    "oasiskv_coordinator.py",
+    "oasiskv_backend.py",
+    "oasiskv_qsa.py",
+)
 
 
-def _resolve_src(arg):
+def _resolve_src(arg: Optional[str]) -> Path:
     src = Path(arg) if arg else _REAL_SRC
     probe = src / "oasiskv_backend.py"
     if probe.is_file() and "OASISKV_REPO_SHIM" in probe.read_text():
         src = _REAL_SRC
-    for name in ("oasiskv_memory_pool.py", "oasiskv_draft_ring.py", "oasiskv_coordinator.py", "oasiskv_backend.py", "oasiskv_qsa.py"):
+    for name in _MODULE_FILES:
         f = src / name
         if not f.is_file():
             raise FileNotFoundError(f"missing OasisKV SGLang source {f}")
@@ -23,57 +46,231 @@ def _resolve_src(arg):
     return src
 
 
-SG = Path(sys.argv[1]) / "python/sglang/srt"
-SRC = _resolve_src(sys.argv[2] if len(sys.argv) > 2 else None)
-print(f"OasisKV SGLang sources: {SRC}")
+_ALREADY_WIRED_MARKERS: Dict[str, Tuple[str, ...]] = {
+    "arg_groups/fields/memory.py": ("enable_oasiskv", "oasiskv_config"),
+    "arg_groups/hisparse_hook.py": ("def validate_oasiskv(", "oasiskv"),
+    "arg_groups/overrides.py": ("def _oasiskv_validation(", "validate_oasiskv"),
+    "arg_groups/auto_kv_sizing.py": ("enable_oasiskv", "OasisKV pools allocate eagerly"),
+    "arg_groups/choices.py": ('"oasiskv"',),
+    "layers/attention/attention_registry.py": (
+        "create_oasiskv_backend",
+        "OasisQSAAttnBackend",
+        '"oasiskv"',
+    ),
+    "model_executor/pool_configurator.py": ("enable_oasiskv",),
+    "mem_cache/kv_cache_configurator.py": (
+        "enable_oasiskv",
+        "is_oasiskv",
+        "_oasiskv_qsa_gpu_fixed_bytes",
+        "_oasiskv_draft_kv_bytes",
+    ),
+    "mem_cache/allocation.py": ("is_oasiskv",),
+    "model_executor/model_runner.py": (
+        "oasiskv_coordinator",
+        "maybe_init_oasiskv_coordinator",
+        "enable_oasiskv",
+    ),
+    "model_executor/runner/decode_cuda_graph_runner.py": (
+        'req_pool_indices_cpu=getattr(forward_batch, "req_pool_indices_cpu", None)',
+        "real_batch_size=raw_bs",
+    ),
+    "managers/scheduler.py": ("oasiskv_coordinator", "is_oasiskv_qsa"),
+    "managers/scheduler_components/batch_result_processor.py": (
+        "oasiskv_coordinator",
+        "is_oasiskv_qsa",
+    ),
+    "managers/scheduler_components/request_retirer.py": ("oasiskv_coordinator",),
+    "speculative/eagle_worker_common.py": (
+        "oasiskv_coordinator",
+        "has_oasiskv",
+        "draft_ring_window_size",
+    ),
+    "speculative/spec_utils.py": ("is_draft_ring",),
+    "speculative/eagle_worker_v2.py": ("is_draft_ring", "_draft_extend_for_prefill_ring"),
+    "speculative/eagle_info.py": ("draft_ring_window_size", "oasiskv_draft_ring"),
+    "managers/schedule_batch.py": ("oasiskv_coordinator", "_oasis_is_qsa"),
+    "managers/scheduler_components/invariant_checker.py": (
+        "is_oasiskv",
+        "conserve_available_size",
+    ),
+    "models/inkling_common/attn.py": ('"oasiskv"',),
+    "arg_groups/model_hook.py": ('"oasiskv"',),
+    "speculative/draft_utils.py": ("is_oasiskv_qsa", "OasisQSAAttnBackend"),
+    "layers/attention/qwen_sparse_attn_backend.py": (
+        "is_oasiskv_qsa",
+        "OasisQSAAttnBackend",
+    ),
+}
 
 
-def edit(rel, old, new, count=1):
-    p = SG / rel
-    s = p.read_text()
-    n = s.count(old)
-    assert n == count, f"{rel}: anchor found {n}x, expected {count}:\n{old}"
-    p.write_text(s.replace(old, new))
+def _assert_regular_file_or_absent(rel: str, path: Path, *, require_exists: bool) -> None:
+    if not os.path.lexists(path):
+        if require_exists:
+            raise FileNotFoundError(f"{rel}: target file not found at {path}")
+        return
+    st = os.lstat(path)
+    if stat.S_ISLNK(st.st_mode):
+        raise RuntimeError(f"{rel}: destination {path} is a symlink; refusing to modify")
+    if not stat.S_ISREG(st.st_mode):
+        raise RuntimeError(
+            f"{rel}: destination {path} exists and is not a regular file"
+        )
 
 
-def edit_any(rel, variants, count=1):
-    """Apply the first matching (old, new) anchor variant (supports v1.0.0 and PR #55182 qwen4 branch)."""
-    p = SG / rel
-    s = p.read_text()
-    for old, new in variants:
-        if s.count(old) == count:
-            p.write_text(s.replace(old, new))
-            return
-    raise AssertionError(
-        f"{rel}: none of {len(variants)} anchor variants matched (expected {count}x):\n{variants[0][0]}"
-    )
+def _validate_ancestors(rel: str, root: Path, target_parent: Path) -> None:
+    try:
+        sub_parts = target_parent.relative_to(root).parts
+    except ValueError as exc:
+        raise RuntimeError(f"{rel}: destination parent {target_parent} escapes {root}") from exc
+    cur = root
+    for part in sub_parts:
+        cur = cur / part
+        if os.path.lexists(cur):
+            if cur.is_symlink() and not cur.is_dir():
+                raise RuntimeError(
+                    f"{rel}: parent path {cur} is a broken or non-directory symlink"
+                )
+            if not cur.is_dir():
+                raise RuntimeError(
+                    f"{rel}: parent path {cur} exists and is not a directory"
+                )
 
 
-# ---- new files (relative imports -> in-tree absolute imports)
-def copy(name, dst, subs):
-    s = (SRC / name).read_text()
-    for a, b in subs:
-        assert a in s, (name, a)
-        s = s.replace(a, b)
-    (SG / dst).write_text(s)
+def _validate_destination_paths(
+    SG: Path, rel_paths: Sequence[str], *, sglang_root: Optional[Path] = None
+) -> None:
+    """Validate every destination path and parent chain before writing a single byte."""
+    if sglang_root is not None:
+        _validate_ancestors("<srt>", sglang_root, SG)
+    if not SG.is_dir():
+        raise FileNotFoundError(f"SGLang srt directory not found: {SG}")
+    for rel in sorted(rel_paths):
+        dst = SG / rel
+        _validate_ancestors(rel, SG, dst.parent)
+        _assert_regular_file_or_absent(rel, dst, require_exists=False)
+        anc = dst.parent
+        while anc != SG and not os.path.lexists(anc):
+            anc = anc.parent
+        if not anc.is_dir():
+            raise RuntimeError(f"{rel}: parent directory {anc} is not a directory")
+        if not os.access(anc, os.W_OK | os.X_OK):
+            raise PermissionError(f"{rel}: parent directory {anc} is not writable")
 
-copy("oasiskv_memory_pool.py", "mem_cache/oasiskv_memory_pool.py", [])
-copy("oasiskv_draft_ring.py", "mem_cache/oasiskv_draft_ring.py", [])
-copy("oasiskv_coordinator.py", "managers/oasiskv_coordinator.py",
-     [("from .oasiskv_memory_pool import", "from sglang.srt.mem_cache.oasiskv_memory_pool import")])
-copy("oasiskv_backend.py", "layers/attention/oasiskv_backend.py",
-     [("from .oasiskv_coordinator import", "from sglang.srt.managers.oasiskv_coordinator import"),
-      ("from .oasiskv_memory_pool import", "from sglang.srt.mem_cache.oasiskv_memory_pool import")])
-copy("oasiskv_qsa.py", "mem_cache/oasiskv_qsa.py",
-     [("from .oasiskv_memory_pool import", "from sglang.srt.mem_cache.oasiskv_memory_pool import")])
 
-# ---- 1. server args: arg_groups/fields/memory.py
-edit("arg_groups/fields/memory.py",
-'''            aliases=["--hierarchical-sparse-attention-extra-config"],
+def _check_not_already_wired(SG: Path) -> None:
+    """Reject already-wired or partially wired checkouts before staging any edits."""
+    hits: List[str] = []
+    for rel, markers in sorted(_ALREADY_WIRED_MARKERS.items()):
+        p = SG / rel
+        if not os.path.lexists(p):
+            continue
+        _validate_ancestors(rel, SG, p.parent)
+        _assert_regular_file_or_absent(rel, p, require_exists=True)
+        text = p.read_text(encoding="utf-8")
+        matched = [m for m in markers if m in text]
+        if matched:
+            hits.append(f"{rel} ({', '.join(repr(m) for m in matched)})")
+    if hits:
+        raise RuntimeError(
+            "SGLang checkout appears already or partially wired with OasisKV; "
+            f"re-run against a clean upstream checkout. Matched: {'; '.join(hits)}"
+        )
+
+
+def _write_file_atomic(path: Path, content: str) -> None:
+    mode = os.lstat(path).st_mode & 0o7777 if os.path.lexists(path) else 0o644
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=path.parent)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(content)
+        os.chmod(tmp_name, mode)
+        os.replace(tmp_name, path)
+    except BaseException:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+
+
+def _plan_wiring(
+    SG: Path, SRC: Path, *, sglang_root: Optional[Path] = None
+) -> Dict[str, str]:
+    """Compute and validate every planned file write in memory without touching disk."""
+    if sglang_root is not None:
+        _validate_ancestors("<srt>", sglang_root, SG)
+    if not SG.is_dir():
+        raise FileNotFoundError(f"SGLang srt directory not found: {SG}")
+
+    _check_not_already_wired(SG)
+
+    staged: Dict[str, str] = {}
+
+    def exists(rel: str) -> bool:
+        return rel in staged or os.path.lexists(SG / rel)
+
+    def read(rel: str) -> str:
+        if rel not in staged:
+            p = SG / rel
+            _validate_ancestors(rel, SG, p.parent)
+            _assert_regular_file_or_absent(rel, p, require_exists=True)
+            staged[rel] = p.read_text(encoding="utf-8")
+        return staged[rel]
+
+    def write(rel: str, content: str) -> None:
+        staged[rel] = content
+
+    def append(rel: str, suffix: str) -> None:
+        write(rel, read(rel) + suffix)
+
+    def edit(rel: str, old: str, new: str, count: int = 1) -> None:
+        s = read(rel)
+        n = s.count(old)
+        if n != count:
+            raise RuntimeError(f"{rel}: anchor found {n}x, expected {count}:\n{old}")
+        write(rel, s.replace(old, new))
+
+    def edit_any(rel: str, variants: Sequence[Tuple[str, str]], count: int = 1) -> None:
+        """Apply the first matching (old, new) anchor variant (main, v1.0.0, PR #55182 qwen4)."""
+        s = read(rel)
+        for old, new in variants:
+            if s.count(old) == count:
+                write(rel, s.replace(old, new))
+                return
+        raise RuntimeError(
+            f"{rel}: none of {len(variants)} anchor variants matched (expected {count}x):\n{variants[0][0]}"
+        )
+
+    def copy(name: str, dst: str, subs: Sequence[Tuple[str, str]]) -> None:
+        dst_path = SG / dst
+        _validate_ancestors(dst, SG, dst_path.parent)
+        if not dst_path.parent.is_dir():
+            raise FileNotFoundError(f"destination directory not found for {dst}: {dst_path.parent}")
+        _assert_regular_file_or_absent(dst, dst_path, require_exists=False)
+        s = (SRC / name).read_text(encoding="utf-8")
+        for a, b in subs:
+            if a not in s:
+                raise RuntimeError(f"{name}: source import anchor not found:\n{a}")
+            s = s.replace(a, b)
+        write(dst, s)
+
+    copy("oasiskv_memory_pool.py", "mem_cache/oasiskv_memory_pool.py", [])
+    copy("oasiskv_draft_ring.py", "mem_cache/oasiskv_draft_ring.py", [])
+    copy("oasiskv_coordinator.py", "managers/oasiskv_coordinator.py",
+         [("from .oasiskv_memory_pool import", "from sglang.srt.mem_cache.oasiskv_memory_pool import")])
+    copy("oasiskv_backend.py", "layers/attention/oasiskv_backend.py",
+         [("from .oasiskv_coordinator import", "from sglang.srt.managers.oasiskv_coordinator import"),
+          ("from .oasiskv_memory_pool import", "from sglang.srt.mem_cache.oasiskv_memory_pool import")])
+    copy("oasiskv_qsa.py", "mem_cache/oasiskv_qsa.py",
+         [("from .oasiskv_memory_pool import", "from sglang.srt.mem_cache.oasiskv_memory_pool import")])
+
+    # ---- 1. server args: arg_groups/fields/memory.py
+    edit("arg_groups/fields/memory.py",
+    '''            aliases=["--hierarchical-sparse-attention-extra-config"],
         ),
     ] = None
 ''',
-'''            aliases=["--hierarchical-sparse-attention-extra-config"],
+    '''            aliases=["--hierarchical-sparse-attention-extra-config"],
         ),
     ] = None
 
@@ -92,9 +289,8 @@ edit("arg_groups/fields/memory.py",
     ] = None
 ''')
 
-# ---- 2. server-arg validation: arg_groups/hisparse_hook.py + overrides.py
-p = SG / "arg_groups/hisparse_hook.py"
-p.write_text(p.read_text() + '''
+    # ---- 2. server-arg validation: arg_groups/hisparse_hook.py + overrides.py
+    append("arg_groups/hisparse_hook.py", '''
 
 def validate_oasiskv(server_args: ServerArgs) -> None:
     """Validate --enable-oasiskv constraints (radix cache, backend, speculation shape)."""
@@ -102,9 +298,10 @@ def validate_oasiskv(server_args: ServerArgs) -> None:
     cfg = resolving_view(server_args)
     if not cfg.enable_oasiskv:
         return
-    assert cfg.disable_radix_cache, (
-        "OasisKV rewrites per-head page contents in place; it requires --disable-radix-cache."
-    )
+    if not cfg.disable_radix_cache:
+        raise ValueError(
+            "OasisKV rewrites per-head page contents in place; it requires --disable-radix-cache."
+        )
     if cfg.enable_hisparse:
         raise ValueError("--enable-oasiskv and --enable-hisparse are mutually exclusive.")
     if getattr(cfg, "enable_unified_memory", False):
@@ -215,13 +412,13 @@ def validate_oasiskv(server_args: ServerArgs) -> None:
                 f"must be multiples of --page-size ({page})."
             )
 ''')
-edit("arg_groups/overrides.py",
-'''    from sglang.srt.arg_groups.hisparse_hook import validate_hisparse
+    edit("arg_groups/overrides.py",
+    '''    from sglang.srt.arg_groups.hisparse_hook import validate_hisparse
 
     validate_hisparse(view)
     return {}
 ''',
-'''    from sglang.srt.arg_groups.hisparse_hook import validate_hisparse
+    '''    from sglang.srt.arg_groups.hisparse_hook import validate_hisparse
 
     validate_hisparse(view)
     return {}
@@ -236,17 +433,42 @@ def _oasiskv_validation(view: Any) -> dict:
     return {}
 ''')
 
-# ---- 3. attention_registry.py + CLI choices.py
-edit("arg_groups/choices.py",
-'''    "flex_attention",
+    # ---- 2b. arg_groups/auto_kv_sizing.py: disable post-capture KV sizing on SGLang main
+    #          whenever --enable-oasiskv is set (OasisKV full/CLOCK pools allocate eagerly).
+    if exists("arg_groups/auto_kv_sizing.py"):
+        edit("arg_groups/auto_kv_sizing.py",
+        '''    enable_hisparse: bool
 ''',
-'''    "flex_attention",
+        '''    enable_hisparse: bool
+    enable_oasiskv: bool = False
+''')
+        edit("arg_groups/auto_kv_sizing.py",
+        '''        enable_hisparse=cfg.enable_hisparse,
+''',
+        '''        enable_hisparse=cfg.enable_hisparse,
+        enable_oasiskv=cfg.enable_oasiskv,
+''')
+        edit("arg_groups/auto_kv_sizing.py",
+        '''    if inputs.compressed_kv_or_minimax_sparse:
+        return "compressed-KV and MiniMax sparse pools allocate eagerly"
+''',
+        '''    if inputs.enable_oasiskv:
+        return "OasisKV pools allocate eagerly"
+    if inputs.compressed_kv_or_minimax_sparse:
+        return "compressed-KV and MiniMax sparse pools allocate eagerly"
+''')
+
+    # ---- 3. attention_registry.py + CLI choices.py
+    edit("arg_groups/choices.py",
+    '''    "flex_attention",
+''',
+    '''    "flex_attention",
     "oasiskv",
 ''')
-edit("layers/attention/attention_registry.py",
-'''@register_attention_backend("flex_attention")
+    edit("layers/attention/attention_registry.py",
+    '''@register_attention_backend("flex_attention")
 ''',
-'''@register_attention_backend("oasiskv")
+    '''@register_attention_backend("oasiskv")
 def create_oasiskv_backend(runner):
     from sglang.srt.layers.attention.oasiskv_backend import OasisKVAttnBackend
 
@@ -255,20 +477,20 @@ def create_oasiskv_backend(runner):
 
 @register_attention_backend("flex_attention")
 ''')
-edit("layers/attention/attention_registry.py",
-'''                prefill_be = runner.prefill_attention_backend_str
+    edit("layers/attention/attention_registry.py",
+    '''                prefill_be = runner.prefill_attention_backend_str
                 decode_be = runner.decode_attention_backend_str
                 assert prefill_be in allowed and decode_be in allowed, (
 ''',
-'''                prefill_be = runner.prefill_attention_backend_str
+    '''                prefill_be = runner.prefill_attention_backend_str
                 decode_be = runner.decode_attention_backend_str
                 if prefill_be == "oasiskv" or decode_be == "oasiskv":
                     allowed = set(allowed) | {"oasiskv"}
                 assert prefill_be in allowed and decode_be in allowed, (
 ''')
 
-edit("layers/attention/attention_registry.py",
-'''            if is_qwen_qsa(runner.model_config.hf_config):
+    edit("layers/attention/attention_registry.py",
+    '''            if is_qwen_qsa(runner.model_config.hf_config):
                 from sglang.srt.layers.attention.qwen_sparse_attn_backend import (
                     QwenSparseAttnBackend,
                 )
@@ -276,7 +498,7 @@ edit("layers/attention/attention_registry.py",
                 logger.info("Using QSA for sparse full-attention layers.")
                 full_attn_backend = QwenSparseAttnBackend(runner)
 ''',
-'''            if is_qwen_qsa(runner.model_config.hf_config):
+    '''            if is_qwen_qsa(runner.model_config.hf_config):
                 from sglang.srt.runtime_context import get_memory
 
                 if get_memory().enable_oasiskv:
@@ -297,15 +519,47 @@ edit("layers/attention/attention_registry.py",
                     full_attn_backend = QwenSparseAttnBackend(runner)
 ''')
 
-edit("model_executor/pool_configurator.py",
-'''        cell_size += self._compute_qsa_cell_size(
+    edit_any("model_executor/pool_configurator.py", [
+        # SGLang main (includes SDSA cell-size calculation after QSA)
+        (
+    '''        cell_size += self._compute_qsa_cell_size(
+            hf_config=model_config.hf_config,
+            num_layers=num_layers,
+            kv_shard_size=kvc.kv_shard_size,
+        )
+        cell_size += self._compute_sdsa_cell_size(
+            hf_config=model_config.hf_config, num_layers=num_layers
+        )
+        return cell_size
+''',
+    '''        _qsa_cell = self._compute_qsa_cell_size(
+            hf_config=model_config.hf_config,
+            num_layers=num_layers,
+            kv_shard_size=kvc.kv_shard_size,
+        )
+        _sdsa_cell = self._compute_sdsa_cell_size(
+            hf_config=model_config.hf_config, num_layers=num_layers
+        )
+        if _qsa_cell > 0 and get_memory().enable_oasiskv:
+            # OasisKV QSA offloads full K/V to pinned host pages (both target & MTP draft);
+            # only the compressed QSA indexer keys (plus any SDSA index keys) scale per
+            # token in GPU HBM (fixed CLOCK slabs are charged separately in
+            # KVCacheConfigurator._oasiskv_qsa_gpu_fixed_bytes).
+            return _qsa_cell + _sdsa_cell
+        cell_size += _qsa_cell + _sdsa_cell
+        return cell_size
+'''
+        ),
+        # SGLang v1.0.0 / qwen4 branch (PR #55182)
+        (
+    '''        cell_size += self._compute_qsa_cell_size(
             hf_config=model_config.hf_config,
             num_layers=num_layers,
             kv_shard_size=kvc.kv_shard_size,
         )
         return cell_size
 ''',
-'''        _qsa_cell = self._compute_qsa_cell_size(
+    '''        _qsa_cell = self._compute_qsa_cell_size(
             hf_config=model_config.hf_config,
             num_layers=num_layers,
             kv_shard_size=kvc.kv_shard_size,
@@ -317,11 +571,18 @@ edit("model_executor/pool_configurator.py",
             return _qsa_cell
         cell_size += _qsa_cell
         return cell_size
-''')
+'''
+        ),
+    ])
 
-# ---- 4. kv_cache_configurator.py: pool + allocator (plain MHA + Hybrid Linear GDN + QSA + MTP draft sizing/addressability/ring)
-edit("mem_cache/kv_cache_configurator.py",
-'''            elif isinstance(token_to_kv_pool_allocator, HiSparseTokenToKVPoolAllocator):
+    # ---- 4. kv_cache_configurator.py: pool + allocator (plain MHA + Hybrid Linear GDN + QSA + MTP draft sizing/addressability/ring)
+    _orig_kv_cfg = read("mem_cache/kv_cache_configurator.py")
+    _kv_cfg_has_mamba_vmm = (
+        "_mamba_sized_after_capture" in _orig_kv_cfg
+        or "post_capture_mamba_active" in _orig_kv_cfg
+    )
+    edit("mem_cache/kv_cache_configurator.py",
+    '''            elif isinstance(token_to_kv_pool_allocator, HiSparseTokenToKVPoolAllocator):
                 # HiSparse's target allocator hands out logical IDs from its
                 # host-expanded address space. Draft KV is direct-indexed by
                 # those shared IDs, so its GPU pool must span the same space.
@@ -334,7 +595,7 @@ edit("mem_cache/kv_cache_configurator.py",
                     sizes, max_total_num_tokens=draft_virtual_id_space
                 )
 ''',
-'''            elif isinstance(
+    '''            elif isinstance(
                 token_to_kv_pool_allocator, HiSparseTokenToKVPoolAllocator
             ) or getattr(token_to_kv_pool_allocator, "is_oasiskv", False):
                 # HiSparse / OasisKV target allocators hand out logical IDs from
@@ -399,14 +660,14 @@ edit("mem_cache/kv_cache_configurator.py",
                         sizes, max_total_num_tokens=draft_virtual_id_space
                     )
 ''')
-edit("mem_cache/kv_cache_configurator.py",
-'''        state = runner_state(
+    edit("mem_cache/kv_cache_configurator.py",
+    '''        state = runner_state(
             req_to_token_pool,
             token_to_kv_pool_allocator,
             table_owns_state=draft_owns_state,
         )
 ''',
-'''        # Both anchors live in KVCacheConfigurator._init_pools; fail loudly if upstream splits it.
+    '''        # Both anchors live in KVCacheConfigurator._init_pools; fail loudly if upstream splits it.
         _oasis_ring = locals().get("_oasiskv_pending_draft_ring")
         if locals().get("_ring_enabled") and _oasis_ring is None:
             raise RuntimeError(
@@ -426,8 +687,8 @@ edit("mem_cache/kv_cache_configurator.py",
             table_owns_state=draft_owns_state,
         )
 ''')
-edit("mem_cache/kv_cache_configurator.py",
-'''        token_to_kv_pool = pool_class(
+    edit("mem_cache/kv_cache_configurator.py",
+    '''        token_to_kv_pool = pool_class(
             page_size=self.pool_page_size,
             size=max_total_num_tokens,
             dtype=self.kv_cache_dtype,
@@ -448,7 +709,7 @@ edit("mem_cache/kv_cache_configurator.py",
             **extra_args,
         )
 ''',
-'''        if get_memory().enable_oasiskv and (not self.is_draft_worker or qsa_profile is not None):
+    '''        if get_memory().enable_oasiskv and (not self.is_draft_worker or qsa_profile is not None):
             if self.use_mla_backend or self.kv_shard_rank is not None:
                 raise ValueError(
                     "--enable-oasiskv hybrid linear support does not support MLA or KV-sharding."
@@ -528,10 +789,10 @@ edit("mem_cache/kv_cache_configurator.py",
             **extra_args,
         )
 ''')
-edit("mem_cache/kv_cache_configurator.py",
-'''    def _dflash_draft_kv_ring_bytes(self) -> int:
+    edit("mem_cache/kv_cache_configurator.py",
+    '''    def _dflash_draft_kv_ring_bytes(self) -> int:
 ''',
-'''    def _oasiskv_qsa_gpu_fixed_bytes(self) -> int:
+    '''    def _oasiskv_qsa_gpu_fixed_bytes(self) -> int:
         if self.is_draft_worker or not get_memory().enable_oasiskv:
             return 0
         from sglang.srt.layers.attention.qsa.config import parse_qsa_profile
@@ -554,6 +815,7 @@ edit("mem_cache/kv_cache_configurator.py",
             max_num_reqs = max(1, int(sched_reqs) // self.attn_dp_size)
         elif (
             self.mambaish_config is not None
+            and not getattr(self, "post_capture_mamba_active", False)
             and get_schedule().max_mamba_cache_size is not None
         ):
             max_num_reqs = max(
@@ -640,6 +902,7 @@ edit("mem_cache/kv_cache_configurator.py",
             max_num_reqs = max(1, int(sched_reqs) // self.attn_dp_size)
         elif (
             self.mambaish_config is not None
+            and not getattr(self, "post_capture_mamba_active", False)
             and get_schedule().max_mamba_cache_size is not None
         ):
             max_num_reqs = max(
@@ -787,15 +1050,71 @@ edit("mem_cache/kv_cache_configurator.py",
 
     def _dflash_draft_kv_ring_bytes(self) -> int:
 ''')
-edit("mem_cache/kv_cache_configurator.py",
-'''        rest_memory -= self._dflash_draft_kv_ring_bytes() / (1 << 30)
+    edit_any("mem_cache/kv_cache_configurator.py", [
+        # SGLang main (includes hyv4_dfly_buffer_gb + reserved_gb accounting)
+        (
+    '''        draft_kv_ring_gb = self._dflash_draft_kv_ring_bytes() / (1 << 30)
+        hyv4_dfly_buffer_gb = self._hyv4_dfly_buffer_bytes() / (1 << 30)
+        rest_memory -= draft_kv_ring_gb + hyv4_dfly_buffer_gb
+
+        # Loaded weights (target + draft) can exceed the static budget
+        if rest_memory <= 0:
+            # The multimodal reservation, draft KV ring, and DFLY buffers come
+            # out of the budget at any fraction, so the fraction has to leave
+            # room for them as well as for the weights.
+            reserved_gb = mm_reservation_gb + draft_kv_ring_gb + hyv4_dfly_buffer_gb
 ''',
-'''        rest_memory -= self._dflash_draft_kv_ring_bytes() / (1 << 30)
+    '''        draft_kv_ring_gb = self._dflash_draft_kv_ring_bytes() / (1 << 30)
+        hyv4_dfly_buffer_gb = self._hyv4_dfly_buffer_bytes() / (1 << 30)
+        oasiskv_reserved_gb = (
+            self._oasiskv_draft_kv_bytes() + self._oasiskv_qsa_gpu_fixed_bytes()
+        ) / (1 << 30)
+        rest_memory -= draft_kv_ring_gb + hyv4_dfly_buffer_gb + oasiskv_reserved_gb
+
+        # Loaded weights (target + draft) can exceed the static budget
+        if rest_memory <= 0:
+            # The multimodal reservation, draft KV ring, DFLY buffers, and OasisKV
+            # fixed/draft reservations come out of the budget at any fraction, so the
+            # fraction has to leave room for them as well as for the weights.
+            reserved_gb = (
+                mm_reservation_gb
+                + draft_kv_ring_gb
+                + hyv4_dfly_buffer_gb
+                + oasiskv_reserved_gb
+            )
+'''
+        ),
+        # SGLang v1.0.0 / qwen4 branch (PR #55182)
+        (
+    '''        rest_memory -= self._dflash_draft_kv_ring_bytes() / (1 << 30)
+''',
+    '''        rest_memory -= self._dflash_draft_kv_ring_bytes() / (1 << 30)
         rest_memory -= self._oasiskv_draft_kv_bytes() / (1 << 30)
         rest_memory -= self._oasiskv_qsa_gpu_fixed_bytes() / (1 << 30)
+'''
+        ),
+    ])
+    # PR #59961 (main): OasisKV allocates full/CLOCK KV eagerly, so keep the Mamba
+    # state pool out of post-capture CUDA VMM sizing when --enable-oasiskv is active.
+    # Keyed off the original upstream text so dropping `-> bool` or renaming the helper
+    # fails loudly instead of silently skipping this guard.
+    if _kv_cfg_has_mamba_vmm:
+        edit("mem_cache/kv_cache_configurator.py",
+    '''        return (
+            self.mambaish_config is not None
+            and self.post_capture_kv_active
+            and not self.is_draft_worker
+            and not get_memory().enable_unified_memory
+''',
+    '''        return (
+            self.mambaish_config is not None
+            and self.post_capture_kv_active
+            and not self.is_draft_worker
+            and not get_memory().enable_unified_memory
+            and not get_memory().enable_oasiskv
 ''')
-edit("mem_cache/kv_cache_configurator.py",
-'''    def _apply_token_constraints(self, token_capacity: int) -> int:
+    edit("mem_cache/kv_cache_configurator.py",
+    '''    def _apply_token_constraints(self, token_capacity: int) -> int:
         """Apply external constraints to token capacity: user cap, PP sync.
 
         Page alignment is handled by the configurator, not here.
@@ -803,7 +1122,7 @@ edit("mem_cache/kv_cache_configurator.py",
         """
         user_limit = get_schedule().max_total_tokens
 ''',
-'''    def _apply_token_constraints(self, token_capacity: int) -> int:
+    '''    def _apply_token_constraints(self, token_capacity: int) -> int:
         """Apply external constraints to token capacity: user cap, PP sync.
 
         Page alignment is handled by the configurator, not here.
@@ -884,8 +1203,8 @@ edit("mem_cache/kv_cache_configurator.py",
                     token_capacity = min(token_capacity, _req_cap)
         user_limit = get_schedule().max_total_tokens
 ''')
-edit("mem_cache/kv_cache_configurator.py",
-'''                follows_target_swa = self._draft_follows_target_swa()
+    edit("mem_cache/kv_cache_configurator.py",
+    '''                follows_target_swa = self._draft_follows_target_swa()
                 token_to_kv_pool = self._build_mha_kv_pool(
                     max_total_num_tokens=(
                         self.memory_pool_config.swa_max_total_num_tokens
@@ -896,7 +1215,7 @@ edit("mem_cache/kv_cache_configurator.py",
                     quant_method=quant_method,
                 )
 ''',
-'''                follows_target_swa = self._draft_follows_target_swa()
+    '''                follows_target_swa = self._draft_follows_target_swa()
                 if get_memory().enable_oasiskv and not self.is_draft_worker:
                     from sglang.srt.mem_cache.oasiskv_draft_ring import (
                         strip_draft_ring_config,
@@ -934,22 +1253,22 @@ edit("mem_cache/kv_cache_configurator.py",
                         quant_method=quant_method,
                     )
 ''')
-edit("mem_cache/kv_cache_configurator.py",
-'''        if get_memory().enable_unified_memory:
+    edit("mem_cache/kv_cache_configurator.py",
+    '''        if get_memory().enable_unified_memory:
             capacity = allocator.size_full
 ''',
-'''        if get_memory().enable_unified_memory or getattr(allocator, "is_oasiskv", False):
+    '''        if get_memory().enable_unified_memory or getattr(allocator, "is_oasiskv", False):
             capacity = allocator.size_full
 ''')
-edit("mem_cache/kv_cache_configurator.py",
-'''            if self.is_hybrid_swa:
+    edit("mem_cache/kv_cache_configurator.py",
+    '''            if self.is_hybrid_swa:
                 token_to_kv_pool = self._build_hybrid_swa_kv_pool(
                     full_max_total_num_tokens=sizes.full_max_total_num_tokens,
                     swa_max_total_num_tokens=sizes.swa_max_total_num_tokens,
                     mha_pool_class=mha_pool_class,
                 )
 ''',
-'''            if self.is_hybrid_swa:
+    '''            if self.is_hybrid_swa:
                 token_to_kv_pool = self._build_hybrid_swa_kv_pool(
                     full_max_total_num_tokens=sizes.full_max_total_num_tokens,
                     swa_max_total_num_tokens=sizes.swa_max_total_num_tokens,
@@ -957,8 +1276,32 @@ edit("mem_cache/kv_cache_configurator.py",
                     req_to_token_pool=req_to_token_pool,
                 )
 ''')
-edit("mem_cache/kv_cache_configurator.py",
-'''    def _build_hybrid_swa_kv_pool(
+    edit_any("mem_cache/kv_cache_configurator.py", [
+        # SGLang main (includes optional hybrid_pool_class)
+        (
+    '''    def _build_hybrid_swa_kv_pool(
+        self,
+        *,
+        full_max_total_num_tokens: Optional[int],
+        swa_max_total_num_tokens: Optional[int],
+        mha_pool_class: type,
+        hybrid_pool_class: Optional[type] = None,
+    ) -> KVCache:
+''',
+    '''    def _build_hybrid_swa_kv_pool(
+        self,
+        *,
+        full_max_total_num_tokens: Optional[int],
+        swa_max_total_num_tokens: Optional[int],
+        mha_pool_class: type,
+        hybrid_pool_class: Optional[type] = None,
+        req_to_token_pool: Optional[ReqToTokenPool] = None,
+    ) -> KVCache:
+'''
+        ),
+        # SGLang v1.0.0 / qwen4 branch (PR #55182)
+        (
+    '''    def _build_hybrid_swa_kv_pool(
         self,
         *,
         full_max_total_num_tokens: Optional[int],
@@ -966,7 +1309,7 @@ edit("mem_cache/kv_cache_configurator.py",
         mha_pool_class: type,
     ) -> KVCache:
 ''',
-'''    def _build_hybrid_swa_kv_pool(
+    '''    def _build_hybrid_swa_kv_pool(
         self,
         *,
         full_max_total_num_tokens: Optional[int],
@@ -974,9 +1317,13 @@ edit("mem_cache/kv_cache_configurator.py",
         mha_pool_class: type,
         req_to_token_pool: Optional[ReqToTokenPool] = None,
     ) -> KVCache:
-''')
-edit("mem_cache/kv_cache_configurator.py",
-'''        token_to_kv_pool = SWAKVPool(
+'''
+        ),
+    ])
+    edit_any("mem_cache/kv_cache_configurator.py", [
+        # SGLang main (hybrid_pool_class or SWAKVPool)
+        (
+    '''        token_to_kv_pool = (hybrid_pool_class or SWAKVPool)(
             size=full_max_total_num_tokens,
             size_swa=size_swa,
             page_size=self.pool_page_size,
@@ -995,7 +1342,131 @@ edit("mem_cache/kv_cache_configurator.py",
             **kwargs,
         )
 ''',
-'''        full_kv_pool_class = None
+    '''        full_kv_pool_class = None
+        if get_memory().enable_oasiskv and not self.is_draft_worker:
+            assert req_to_token_pool is not None, (
+                "--enable-oasiskv hybrid SWA pool build requires req_to_token_pool"
+            )
+            from sglang.srt.mem_cache.oasiskv_draft_ring import (
+                strip_draft_ring_config,
+            )
+            from sglang.srt.mem_cache.oasiskv_memory_pool import build_oasiskv_pool
+
+            _hf_text = getattr(self.model_config, "hf_text_config", None)
+            num_kv_shared = int(getattr(_hf_text, "num_kv_shared_layers", 0) or 0)
+            _shared_full_entries = []
+            if num_kv_shared > 0:
+                _layer_types = list(getattr(_hf_text, "layer_types", None) or ())
+                _n_hidden = int(getattr(_hf_text, "num_hidden_layers", len(_layer_types)) or len(_layer_types))
+                _first_shared = _n_hidden - num_kv_shared
+                _prev_types = _layer_types[:_first_shared]
+                _start_l = int(self.layer_info.start_layer)
+                _end_l = int(self.layer_info.end_layer)
+                for _lid in range(max(_first_shared, _start_l), min(_n_hidden, _end_l)):
+                    if _lid < len(_layer_types) and _layer_types[_lid] == "full_attention":
+                        if "full_attention" not in _prev_types:
+                            raise ValueError(
+                                f"OasisKV shared full-attention layer {_lid} has no owner in layers 0..{_first_shared - 1}"
+                            )
+                        _owner_gid = len(_prev_types) - 1 - _prev_types[::-1].index("full_attention")
+                        _shared_full_entries.append((int(_lid), int(_owner_gid)))
+            _shared_full_set = {_lid for _lid, _ in _shared_full_entries}
+            _owner_gids = [int(gid) for gid in full_attention_layer_ids if int(gid) not in _shared_full_set]
+            _owner_to_dense = {gid: i for i, gid in enumerate(_owner_gids)}
+            _graph_lids = list(_owner_gids)
+            _layer_kv_source = list(range(len(_owner_gids)))
+            for _lid, _owner_gid in _shared_full_entries:
+                if _owner_gid not in _owner_to_dense:
+                    raise ValueError(
+                        f"OasisKV shared full-attention layer {_lid} references owner {_owner_gid} "
+                        f"outside this stage's full_attention_layer_ids={list(full_attention_layer_ids)}"
+                    )
+                _graph_lids.append(_lid)
+                _layer_kv_source.append(_owner_to_dense[_owner_gid])
+            _has_shared_full = len(_shared_full_entries) > 0
+            _oasis_full_tokens = full_max_total_num_tokens
+            if _has_shared_full and len(_graph_lids) > len(full_attention_layer_ids) > 0:
+                # Only scale when upstream passed owner-only full_attention_layer_ids (budgeted
+                # for fewer layers than len(_graph_lids)); when upstream already includes shared
+                # full layers, len(_graph_lids) == len(full_attention_layer_ids) and no scaling is needed.
+                _oasis_full_tokens = (
+                    (full_max_total_num_tokens * len(full_attention_layer_ids))
+                    // len(_graph_lids)
+                    // self.pool_page_size
+                ) * self.pool_page_size
+                _oasis_full_tokens = max(_oasis_full_tokens, self.pool_page_size)
+            _rel_extent = int(
+                getattr(_hf_text, "rel_extent", 0)
+                or getattr(self.model_config.hf_config, "rel_extent", 0)
+                or 0
+            )
+            oasis_full_pool = build_oasiskv_pool(
+                max_total_num_tokens=_oasis_full_tokens,
+                page_size=self.pool_page_size,
+                kv_dtype=self.kv_cache_dtype,
+                num_q_heads=self.model_config.get_num_attention_heads(
+                    get_parallel().attn_tp_size
+                ),
+                num_kv_heads=self.model_config.get_num_kv_heads(
+                    get_parallel().attn_tp_size, get_parallel().attn_dcp_size
+                ),
+                head_dim=self.model_config.head_dim,
+                num_layers=len(_graph_lids),
+                start_layer=0,
+                max_context_len=req_to_token_pool.req_to_token.shape[1],
+                num_rows=req_to_token_pool.req_to_token.shape[0],
+                device=self.device,
+                config_json=strip_draft_ring_config(get_memory().oasiskv_config),
+                rel_extent=_rel_extent,
+                layer_kv_source=_layer_kv_source if _has_shared_full else None,
+            )
+            if _has_shared_full:
+                oasis_full_pool.model_graph_layer_ids = tuple(_graph_lids)
+            full_kv_pool_class = lambda **_kw: oasis_full_pool
+            full_max_total_num_tokens = _oasis_full_tokens
+        token_to_kv_pool = (hybrid_pool_class or SWAKVPool)(
+            size=full_max_total_num_tokens,
+            size_swa=size_swa,
+            page_size=self.pool_page_size,
+            dtype=self.kv_cache_dtype,
+            post_capture_active=self.post_capture_kv_active,
+            head_num=self.model_config.get_num_kv_heads(
+                get_parallel().attn_tp_size, get_parallel().attn_dcp_size
+            ),
+            head_dim=self.model_config.head_dim,
+            swa_attention_layer_ids=swa_attention_layer_ids,
+            full_attention_layer_ids=full_attention_layer_ids,
+            device=self.device,
+            enable_kv_cache_copy=(get_spec().speculative_algorithm is not None),
+            token_to_kv_pool_class=swa_pool_class,
+            full_kv_pool_class=full_kv_pool_class,
+            enable_memory_saver=get_exec().features.enable_memory_saver,
+            **kwargs,
+        )
+'''
+        ),
+        # SGLang v1.0.0 / qwen4 branch (PR #55182)
+        (
+    '''        token_to_kv_pool = SWAKVPool(
+            size=full_max_total_num_tokens,
+            size_swa=size_swa,
+            page_size=self.pool_page_size,
+            dtype=self.kv_cache_dtype,
+            post_capture_active=self.post_capture_kv_active,
+            head_num=self.model_config.get_num_kv_heads(
+                get_parallel().attn_tp_size, get_parallel().attn_dcp_size
+            ),
+            head_dim=self.model_config.head_dim,
+            swa_attention_layer_ids=swa_attention_layer_ids,
+            full_attention_layer_ids=full_attention_layer_ids,
+            device=self.device,
+            enable_kv_cache_copy=(get_spec().speculative_algorithm is not None),
+            token_to_kv_pool_class=swa_pool_class,
+            enable_memory_saver=get_exec().features.enable_memory_saver,
+            **kwargs,
+        )
+''',
+    '''        full_kv_pool_class = None
         if get_memory().enable_oasiskv and not self.is_draft_worker:
             assert req_to_token_pool is not None, (
                 "--enable-oasiskv hybrid SWA pool build requires req_to_token_pool"
@@ -1096,9 +1567,11 @@ edit("mem_cache/kv_cache_configurator.py",
             enable_memory_saver=get_exec().features.enable_memory_saver,
             **kwargs,
         )
-''')
-edit("mem_cache/kv_cache_configurator.py",
-'''                elif self.is_hybrid_swa:
+'''
+        ),
+    ])
+    edit("mem_cache/kv_cache_configurator.py",
+    '''                elif self.is_hybrid_swa:
                     token_to_kv_pool_allocator = SWATokenToKVPoolAllocator(
                         sizes.full_max_total_num_tokens,
                         sizes.swa_max_total_num_tokens,
@@ -1110,7 +1583,7 @@ edit("mem_cache/kv_cache_configurator.py",
                         req_to_token_pool=req_to_token_pool,
                     )
 ''',
-'''                elif self.is_hybrid_swa:
+    '''                elif self.is_hybrid_swa:
                     if getattr(
                         getattr(token_to_kv_pool, "full_kv_pool", None),
                         "is_oasiskv",
@@ -1147,14 +1620,14 @@ edit("mem_cache/kv_cache_configurator.py",
                             req_to_token_pool=req_to_token_pool,
                         )
 ''')
-edit("mem_cache/kv_cache_configurator.py",
-'''                else:
+    edit("mem_cache/kv_cache_configurator.py",
+    '''                else:
                     if get_memory().enable_hisparse:
                         from sglang.srt.mem_cache.sparsity import (
                             parse_hisparse_config,
                         )
 ''',
-'''                else:
+    '''                else:
                     _oasis_inner = (
                         token_to_kv_pool.full_kv_pool
                         if isinstance(token_to_kv_pool, HybridLinearKVPool)
@@ -1193,15 +1666,15 @@ edit("mem_cache/kv_cache_configurator.py",
                         )
 ''')
 
-# ---- 4b. mem_cache/allocation.py: logical-only spec decode reservations for OasisKV (own branch, no HiSparse dependency)
-edit("mem_cache/allocation.py",
-'''                if out_cache_loc is None:
+    # ---- 4b. mem_cache/allocation.py: logical-only spec decode reservations for OasisKV (own branch, no HiSparse dependency)
+    edit("mem_cache/allocation.py",
+    '''                if out_cache_loc is None:
                     raise RuntimeError(
                         "HiSparse spec decode failed to allocate logical KV slots."
                     )
             else:
 ''',
-'''                if out_cache_loc is None:
+    '''                if out_cache_loc is None:
                     raise RuntimeError(
                         "HiSparse spec decode failed to allocate logical KV slots."
                     )
@@ -1223,13 +1696,13 @@ edit("mem_cache/allocation.py",
             else:
 ''')
 
-# ---- 5. model_runner.py
-edit("model_executor/model_runner.py",
-'''    if not is_draft_worker:
+    # ---- 5. model_runner.py
+    edit("model_executor/model_runner.py",
+    '''    if not is_draft_worker:
         return None
     return draft_attention_backend or get_spec().speculative_draft_attention_backend
 ''',
-'''    if not is_draft_worker:
+    '''    if not is_draft_worker:
         return None
     resolved = draft_attention_backend or get_spec().speculative_draft_attention_backend
     if resolved is None and get_memory().enable_oasiskv and get_exec().kernel.attention_backend == "oasiskv":
@@ -1237,29 +1710,29 @@ edit("model_executor/model_runner.py",
         return "flashinfer"
     return resolved
 ''')
-edit("model_executor/model_runner.py",
-'''        # For hisparse (must be set before initialize() so CUDA graph capture can see it)
+    edit("model_executor/model_runner.py",
+    '''        # For hisparse (must be set before initialize() so CUDA graph capture can see it)
         self.hisparse_coordinator = None
 ''',
-'''        # For hisparse (must be set before initialize() so CUDA graph capture can see it)
+    '''        # For hisparse (must be set before initialize() so CUDA graph capture can see it)
         self.hisparse_coordinator = None
         # OasisKV coordinator (target KV only; created before CUDA graph capture)
         self.oasiskv_coordinator = None
 ''')
-edit("model_executor/model_runner.py",
-'''        self.maybe_init_hisparse_coordinator()
+    edit("model_executor/model_runner.py",
+    '''        self.maybe_init_hisparse_coordinator()
 
         self.init_routed_experts_capturer()
 ''',
-'''        self.maybe_init_hisparse_coordinator()
+    '''        self.maybe_init_hisparse_coordinator()
         self.maybe_init_oasiskv_coordinator()
 
         self.init_routed_experts_capturer()
 ''')
-edit("model_executor/model_runner.py",
-'''    def maybe_init_hisparse_coordinator(self):
+    edit("model_executor/model_runner.py",
+    '''    def maybe_init_hisparse_coordinator(self):
 ''',
-'''    def maybe_init_oasiskv_coordinator(self):
+    '''    def maybe_init_oasiskv_coordinator(self):
         if not get_memory().enable_oasiskv or self.is_draft_worker:
             return
         import json
@@ -1344,12 +1817,12 @@ edit("model_executor/model_runner.py",
 
     def maybe_init_hisparse_coordinator(self):
 ''')
-edit("model_executor/model_runner.py",
-'''    @property
+    edit("model_executor/model_runner.py",
+    '''    @property
     def logical_max_total_num_tokens(self):
         """Request-token capacity in logical tokens, not per-rank DCP rows."""
 ''',
-'''    @property
+    '''    @property
     def logical_max_total_num_tokens(self):
         """Request-token capacity in logical tokens, not per-rank DCP rows."""
         if getattr(self, "oasiskv_coordinator", None) is not None:
@@ -1359,41 +1832,41 @@ edit("model_executor/model_runner.py",
                 self.token_to_kv_pool_allocator.size,
             )
 ''')
-edit("model_executor/model_runner.py",
-'''        if self.enable_hisparse:
+    edit("model_executor/model_runner.py",
+    '''        if self.enable_hisparse:
             # HiSparse uses the host-backed full pool capacity.
 ''',
-'''        if self.enable_hisparse or self.oasiskv_coordinator is not None:
+    '''        if self.enable_hisparse or self.oasiskv_coordinator is not None:
             # HiSparse / OasisKV use the host-backed full logical pool capacity.
 ''')
 
-# ---- 6. decode_cuda_graph_runner.py: host req ids + real_batch_size on the replay view (no device sync)
-edit("model_executor/runner/decode_cuda_graph_runner.py",
-'''        req_pool_indices=buffers.req_pool_indices[:bs],
+    # ---- 6. decode_cuda_graph_runner.py: host req ids + real_batch_size on the replay view (no device sync)
+    edit("model_executor/runner/decode_cuda_graph_runner.py",
+    '''        req_pool_indices=buffers.req_pool_indices[:bs],
         seq_lens=buffers.seq_lens[:bs],
 ''',
-'''        req_pool_indices=buffers.req_pool_indices[:bs],
+    '''        req_pool_indices=buffers.req_pool_indices[:bs],
         req_pool_indices_cpu=getattr(forward_batch, "req_pool_indices_cpu", None),
         real_batch_size=raw_bs,
         seq_lens=buffers.seq_lens[:bs],
 ''')
 
-# ---- 7. scheduler.py: coordinator handle + staging reclaim each loop
-edit("managers/scheduler.py",
-'''        self.init_hisparse_coordinator()
+    # ---- 7. scheduler.py: coordinator handle + staging reclaim each loop
+    edit("managers/scheduler.py",
+    '''        self.init_hisparse_coordinator()
 ''',
-'''        self.init_hisparse_coordinator()
+    '''        self.init_hisparse_coordinator()
         self.oasiskv_coordinator = getattr(
             self.tp_worker.model_runner, "oasiskv_coordinator", None
         )
         if self.oasiskv_coordinator is not None:
             self.oasiskv_coordinator.set_decode_producer_stream(self.forward_stream)
 ''')
-edit("managers/scheduler.py",
-'''        # HiSparse has its own prefill-to-decode transition; skip last_batch merge.
+    edit("managers/scheduler.py",
+    '''        # HiSparse has its own prefill-to-decode transition; skip last_batch merge.
         if self.enable_hisparse:
 ''',
-'''        # OasisKV: return surplus staging pages of admitted requests (event polls only).
+    '''        # OasisKV: return surplus staging pages of admitted requests (event polls only).
         if self.oasiskv_coordinator is not None:
             self.oasiskv_coordinator.move_ready_reqs()
             running_batch.batch_is_full = False
@@ -1401,9 +1874,9 @@ edit("managers/scheduler.py",
         if self.enable_hisparse:
 ''')
 
-# ---- 8. batch_result_processor.py: admit prefilled requests
-edit("managers/scheduler_components/batch_result_processor.py",
-'''                        if get_memory().enable_hisparse:
+    # ---- 8. batch_result_processor.py: admit prefilled requests
+    edit("managers/scheduler_components/batch_result_processor.py",
+    '''                        if get_memory().enable_hisparse:
                             kv_ops.append(
                                 partial(
                                     self.hisparse_coordinator.admit_request_into_staging,
@@ -1411,7 +1884,7 @@ edit("managers/scheduler_components/batch_result_processor.py",
                                 )
                             )
 ''',
-'''                        if get_memory().enable_hisparse:
+    '''                        if get_memory().enable_hisparse:
                             kv_ops.append(
                                 partial(
                                     self.hisparse_coordinator.admit_request_into_staging,
@@ -1427,40 +1900,88 @@ edit("managers/scheduler_components/batch_result_processor.py",
                             )
 ''')
 
-# ---- 9. request_retirer.py: finish/abort + retract cleanup
-edit("managers/scheduler_components/request_retirer.py",
-'''        # HiSparse clears its mapping of the row before the row is freed.
+    # ---- 9. request_retirer.py: finish/abort + retract cleanup
+    edit("managers/scheduler_components/request_retirer.py",
+    '''        # HiSparse clears its mapping of the row before the row is freed.
         if req.kv.holds_kv and self.hisparse_coordinator is not None:
             self.hisparse_coordinator.release_request(req)
 ''',
-'''        # HiSparse clears its mapping of the row before the row is freed.
+    '''        # HiSparse clears its mapping of the row before the row is freed.
         if req.kv.holds_kv and self.hisparse_coordinator is not None:
             self.hisparse_coordinator.release_request(req)
         if req.kv.holds_kv and self.oasiskv_coordinator is not None:
             self.oasiskv_coordinator.release_request(req)
 ''')
-edit("managers/scheduler_components/request_retirer.py",
-'''        if req.kv.holds_kv and self.hisparse_coordinator is not None:
+    edit_any("managers/scheduler_components/request_retirer.py", [
+        # SGLang main (_prepare_retraction)
+        (
+    '''        if req.kv.holds_kv and self.hisparse_coordinator is not None:
             self.hisparse_coordinator.release_request(req)
 
-        # PD decode backs the KV up''',
-'''        if req.kv.holds_kv and self.hisparse_coordinator is not None:
+        if req.eviction_request is not None and not isinstance(''',
+    '''        if req.kv.holds_kv and self.hisparse_coordinator is not None:
             self.hisparse_coordinator.release_request(req)
         if req.kv.holds_kv and self.oasiskv_coordinator is not None:
             self.oasiskv_coordinator.release_request(req)
 
-        # PD decode backs the KV up''')
+        if req.eviction_request is not None and not isinstance('''
+        ),
+        # SGLang v1.0.0 / qwen4 branch (PR #55182)
+        (
+    '''        if req.kv.holds_kv and self.hisparse_coordinator is not None:
+            self.hisparse_coordinator.release_request(req)
 
-# ---- 10. eagle_worker_common.py: disable post-verify shortcut & commit only verified tokens
-edit("speculative/eagle_worker_common.py",
-'''    clears_c128 = isinstance(kvcache, DeepSeekV4TokenToKVPool)
+        # PD decode backs the KV up''',
+    '''        if req.kv.holds_kv and self.hisparse_coordinator is not None:
+            self.hisparse_coordinator.release_request(req)
+        if req.kv.holds_kv and self.oasiskv_coordinator is not None:
+            self.oasiskv_coordinator.release_request(req)
+
+        # PD decode backs the KV up'''
+        ),
+    ])
+
+    # ---- 10. eagle_worker_common.py: disable post-verify shortcut & commit only verified tokens
+    edit_any("speculative/eagle_worker_common.py", [
+        # SGLang main
+        (
+    '''    clears_c128 = isinstance(kvcache, DeepSeekV4TokenToKVPool)
+
+    logits, sampling_info = verify.adjust(
+        logits_output, host_tree=host_tree, barrier=sampling_barrier
+    )
+    # The post-verify graphs skip the c128 cleanup below. They replay only rounds
+    # no stage edits, so commit never cuts their accept.
+    post = None
+    if post_verify_graphs is not None and not clears_c128:
+''',
+    '''    clears_c128 = isinstance(kvcache, DeepSeekV4TokenToKVPool)
+    _oasis_coord = getattr(target_worker.model_runner, "oasiskv_coordinator", None)
+    # Native QSA's OasisQSAPrefixCoordinator has no post-verify commit (QSA verify KV is
+    # written straight to host pages), so it keeps SGLang's post-verify graphs.
+    has_oasiskv = _oasis_coord is not None and not getattr(
+        _oasis_coord, "is_oasiskv_qsa", False
+    )
+
+    logits, sampling_info = verify.adjust(
+        logits_output, host_tree=host_tree, barrier=sampling_barrier
+    )
+    # The post-verify graphs skip the c128 / OasisKV post-verify commit below.
+    # They replay only rounds no stage edits, so commit never cuts their accept.
+    post = None
+    if post_verify_graphs is not None and not clears_c128 and not has_oasiskv:
+'''
+        ),
+        # SGLang v1.0.0 / qwen4 branch (PR #55182)
+        (
+    '''    clears_c128 = isinstance(kvcache, DeepSeekV4TokenToKVPool)
     # SGLang's post-verify graphs when they are on, for a batch they can replay;
     # they skip the c128 cleanup below, so not for a KV pool that needs it.
     post = (
         None
         if post_verify_graphs is None or clears_c128
 ''',
-'''    clears_c128 = isinstance(kvcache, DeepSeekV4TokenToKVPool)
+    '''    clears_c128 = isinstance(kvcache, DeepSeekV4TokenToKVPool)
     _oasis_coord = getattr(target_worker.model_runner, "oasiskv_coordinator", None)
     # Native QSA's OasisQSAPrefixCoordinator has no post-verify commit (QSA verify KV is
     # written straight to host pages), so it keeps SGLang's post-verify graphs.
@@ -1472,15 +1993,17 @@ edit("speculative/eagle_worker_common.py",
     post = (
         None
         if post_verify_graphs is None or clears_c128 or has_oasiskv
-''')
-edit("speculative/eagle_worker_common.py",
-'''    if batch.hisparse_coordinator is not None:
+'''
+        ),
+    ])
+    edit("speculative/eagle_worker_common.py",
+    '''    if batch.hisparse_coordinator is not None:
         batch.hisparse_coordinator.commit_spec_accept_tokens(
             batch=batch,
             accept_indices=accept_index,
         )
 ''',
-'''    if batch.hisparse_coordinator is not None:
+    '''    if batch.hisparse_coordinator is not None:
         batch.hisparse_coordinator.commit_spec_accept_tokens(
             batch=batch,
             accept_indices=accept_index,
@@ -1498,15 +2021,15 @@ edit("speculative/eagle_worker_common.py",
         oasiskv.commit_spec_accept_tokens(rows_cpu, accept_lens.tolist())
 ''')
 
-# ---- 10b. OasisKV draft KV ring: Anchor B2 (spec_utils), Anchor C (eagle_worker_v2.draft),
-#           Anchor D (eagle_worker_common + eagle_info), Anchor E (eagle_worker_v2._draft_extend_for_prefill)
-edit("speculative/spec_utils.py",
-'''    # Read through the resolving view: handle_speculative_decoding declares both
+    # ---- 10b. OasisKV draft KV ring: Anchor B2 (spec_utils), Anchor C (eagle_worker_v2.draft),
+    #           Anchor D (eagle_worker_common + eagle_info), Anchor E (eagle_worker_v2._draft_extend_for_prefill)
+    edit("speculative/spec_utils.py",
+    '''    # Read through the resolving view: handle_speculative_decoding declares both
     # fields rather than assigning them, so the raw field holds the unvalidated input.
     cfg = resolving_view(model_runner.server_args)
     window_size = int(cfg.speculative_draft_window_size or 0)
 ''',
-'''    _ring_pool = getattr(model_runner, "req_to_token_pool", None)
+    '''    _ring_pool = getattr(model_runner, "req_to_token_pool", None)
     if getattr(_ring_pool, "is_draft_ring", False):
         return int(_ring_pool.draft_window_size), int(_ring_pool.draft_sink_size)
     # Read through the resolving view: handle_speculative_decoding declares both
@@ -1515,8 +2038,8 @@ edit("speculative/spec_utils.py",
     window_size = int(cfg.speculative_draft_window_size or 0)
 ''')
 
-edit("speculative/eagle_worker_v2.py",
-'''        forward_batch, can_run_decode_cuda_graph, iteration_ids = prepare_for_draft(
+    edit("speculative/eagle_worker_v2.py",
+    '''        forward_batch, can_run_decode_cuda_graph, iteration_ids = prepare_for_draft(
             draft_input,
             self.req_to_token_pool,
             batch,
@@ -1528,7 +2051,7 @@ edit("speculative/eagle_worker_v2.py",
             num_draft_tokens=self.speculative_num_draft_tokens,
         )
 ''',
-'''        _draft_ring = getattr(
+    '''        _draft_ring = getattr(
             self.draft_runner.req_to_token_pool, "is_draft_ring", False
         )
         forward_batch, can_run_decode_cuda_graph, iteration_ids = prepare_for_draft(
@@ -1555,8 +2078,8 @@ edit("speculative/eagle_worker_v2.py",
         )
 ''')
 
-edit("speculative/eagle_worker_common.py",
-'''    forward_batch = ForwardBatch.init_new(
+    edit("speculative/eagle_worker_common.py",
+    '''    forward_batch = ForwardBatch.init_new(
         batch,
         draft_model_runner,
         capture_hidden_mode=capture_mode,
@@ -1567,7 +2090,7 @@ edit("speculative/eagle_worker_common.py",
     # Forward sees post-write length (draft extend writes num_draft_tokens
     # slots); mutation stays on forward_batch to preserve SB.seq_lens.
 ''',
-'''    _ring_pool = getattr(draft_model_runner, "req_to_token_pool", None)
+    '''    _ring_pool = getattr(draft_model_runner, "req_to_token_pool", None)
     _is_draft_ring = getattr(_ring_pool, "is_draft_ring", False)
     if _is_draft_ring:
         assert num_front_tokens == 0, (
@@ -1599,14 +2122,14 @@ edit("speculative/eagle_worker_common.py",
     # slots); mutation stays on forward_batch to preserve SB.seq_lens.
 ''')
 
-edit("speculative/eagle_info.py",
-'''    # None for draft-extend's idle batch; attention backends fall back to
+    edit("speculative/eagle_info.py",
+    '''    # None for draft-extend's idle batch; attention backends fall back to
     # rebuilding plain metadata from seq_lens when this is None.
     kv_indptr: torch.Tensor = None
 
     def __post_init__(self):
 ''',
-'''    # None for draft-extend's idle batch; attention backends fall back to
+    '''    # None for draft-extend's idle batch; attention backends fall back to
     # rebuilding plain metadata from seq_lens when this is None.
     kv_indptr: torch.Tensor = None
 
@@ -1618,8 +2141,8 @@ edit("speculative/eagle_info.py",
     def __post_init__(self):
 ''')
 
-edit("speculative/eagle_info.py",
-'''        # Constant num_tokens_per_req qo layout (required for cuda-graph capture).
+    edit("speculative/eagle_info.py",
+    '''        # Constant num_tokens_per_req qo layout (required for cuda-graph capture).
         qo_indptr = torch.arange(
             0,
             (bs + 1) * self.num_tokens_per_req,
@@ -1630,7 +2153,7 @@ edit("speculative/eagle_info.py",
         cum_kv_seq_len = torch.zeros((bs + 1,), dtype=torch.int32, device=device)
         cum_kv_seq_len[1:] = torch.cumsum(paged_kernel_lens, dim=0)
 ''',
-'''        # Constant num_tokens_per_req qo layout (required for cuda-graph capture).
+    '''        # Constant num_tokens_per_req qo layout (required for cuda-graph capture).
         qo_indptr = torch.arange(
             0,
             (bs + 1) * self.num_tokens_per_req,
@@ -1661,14 +2184,14 @@ edit("speculative/eagle_info.py",
         cum_kv_seq_len[1:] = torch.cumsum(paged_kernel_lens, dim=0)
 ''')
 
-edit_any("speculative/eagle_worker_v2.py", [
-    # SGLang v1.0.0
-    (
-'''        self.draft_runtime.note_draft_extend()
+    edit_any("speculative/eagle_worker_v2.py", [
+        # SGLang v1.0.0
+        (
+    '''        self.draft_runtime.note_draft_extend()
         # Construct input_ids
         if not batch.forward_mode.is_idle():
 ''',
-'''        self.draft_runtime.note_draft_extend()
+    '''        self.draft_runtime.note_draft_extend()
         if not batch.forward_mode.is_idle() and getattr(
             self.draft_runner.req_to_token_pool, "is_draft_ring", False
         ):
@@ -1681,13 +2204,13 @@ edit_any("speculative/eagle_worker_v2.py", [
         # Construct input_ids
         if not batch.forward_mode.is_idle():
 '''
-    ),
-    # SGLang qwen4 branch (PR #55182)
-    (
-'''        self.draft_runtime.note_draft_extend()
+        ),
+        # SGLang qwen4 branch (PR #55182)
+        (
+    '''        self.draft_runtime.note_draft_extend()
         if self.can_split_prefill_draft_extend and should_split_prefill_draft_extend(
 ''',
-'''        self.draft_runtime.note_draft_extend()
+    '''        self.draft_runtime.note_draft_extend()
         if not batch.forward_mode.is_idle() and getattr(
             self.draft_runner.req_to_token_pool, "is_draft_ring", False
         ):
@@ -1699,13 +2222,13 @@ edit_any("speculative/eagle_worker_v2.py", [
             )
         if self.can_split_prefill_draft_extend and should_split_prefill_draft_extend(
 '''
-    ),
-])
+        ),
+    ])
 
-edit("speculative/eagle_worker_v2.py",
-'''    def _draft_extend_for_prefill(
+    edit("speculative/eagle_worker_v2.py",
+    '''    def _draft_extend_for_prefill(
 ''',
-'''    def _draft_extend_for_prefill_ring(
+    '''    def _draft_extend_for_prefill_ring(
         self,
         batch: ScheduleBatch,
         *,
@@ -2046,63 +2569,65 @@ edit("speculative/eagle_worker_v2.py",
 
     def _draft_extend_for_prefill(
 ''')
-# ---- 11. plumb the coordinator into the scheduler components
-edit("managers/scheduler_components/request_retirer.py",
-'''        hisparse_coordinator: Optional[HiSparseCoordinator],
+    # ---- 11. plumb the coordinator into the scheduler components
+    edit("managers/scheduler_components/request_retirer.py",
+    '''        hisparse_coordinator: Optional[HiSparseCoordinator],
         uocr_runtime: Optional[UocrSchedulerRuntime],
 ''',
-'''        hisparse_coordinator: Optional[HiSparseCoordinator],
+    '''        hisparse_coordinator: Optional[HiSparseCoordinator],
         uocr_runtime: Optional[UocrSchedulerRuntime],
         oasiskv_coordinator: Optional[object] = None,
 ''')
-edit("managers/scheduler_components/request_retirer.py",
-'''        self.hisparse_coordinator = hisparse_coordinator
+    edit("managers/scheduler_components/request_retirer.py",
+    '''        self.hisparse_coordinator = hisparse_coordinator
 ''',
-'''        self.hisparse_coordinator = hisparse_coordinator
+    '''        self.hisparse_coordinator = hisparse_coordinator
         self.oasiskv_coordinator = oasiskv_coordinator
 ''')
-edit("managers/scheduler_components/batch_result_processor.py",
-'''    hisparse_coordinator: Optional[HiSparseCoordinator]
+    edit("managers/scheduler_components/batch_result_processor.py",
+    '''    hisparse_coordinator: Optional[HiSparseCoordinator]
     req_to_token_pool: ReqToTokenPool
 ''',
-'''    hisparse_coordinator: Optional[HiSparseCoordinator]
+    '''    hisparse_coordinator: Optional[HiSparseCoordinator]
     oasiskv_coordinator: Optional[object] = None
     req_to_token_pool: ReqToTokenPool
 ''')
-edit("managers/scheduler.py",
-'''            beam_coordinator=self.beam_coordinator,
+    edit("managers/scheduler.py",
+    '''            beam_coordinator=self.beam_coordinator,
             hisparse_coordinator=self.hisparse_coordinator,
             uocr_runtime=self.uocr_runtime,
 ''',
-'''            beam_coordinator=self.beam_coordinator,
+    '''            beam_coordinator=self.beam_coordinator,
             hisparse_coordinator=self.hisparse_coordinator,
             oasiskv_coordinator=self.oasiskv_coordinator,
             uocr_runtime=self.uocr_runtime,
 ''')
-edit("managers/scheduler.py",
-'''            tree_cache=self.tree_cache,
+    edit("managers/scheduler.py",
+    '''            tree_cache=self.tree_cache,
             hisparse_coordinator=self.hisparse_coordinator,
             req_to_token_pool=self.req_to_token_pool,
 ''',
-'''            tree_cache=self.tree_cache,
+    '''            tree_cache=self.tree_cache,
             hisparse_coordinator=self.hisparse_coordinator,
             oasiskv_coordinator=self.oasiskv_coordinator,
             req_to_token_pool=self.req_to_token_pool,
 ''')
-edit("managers/scheduler.py",
-'''        new_batch.hisparse_coordinator = self.hisparse_coordinator
+    edit("managers/scheduler.py",
+    '''        new_batch.hisparse_coordinator = self.hisparse_coordinator
 ''',
-'''        new_batch.hisparse_coordinator = self.hisparse_coordinator
+    '''        new_batch.hisparse_coordinator = self.hisparse_coordinator
         new_batch.oasiskv_coordinator = self.oasiskv_coordinator
 ''')
-edit_any("managers/scheduler.py", [
-    # SGLang v1.0.0
-    (
-'''        new_batch.prepare_for_extend()
+    edit_any("managers/scheduler.py", [
+        # SGLang main (admits sampling_params_pool after prepare_for_extend)
+        (
+    '''        new_batch.prepare_for_extend()
+        self.sampling_params_pool.admit(new_batch.reqs)
 
         if self.tp_worker.model_runner.prefill_aware_swa:
 ''',
-'''        new_batch.prepare_for_extend()
+    '''        new_batch.prepare_for_extend()
+        self.sampling_params_pool.admit(new_batch.reqs)
         if (
             self.oasiskv_coordinator is not None
             and self.chunked_req is not None
@@ -2116,17 +2641,38 @@ edit_any("managers/scheduler.py", [
 
         if self.tp_worker.model_runner.prefill_aware_swa:
 '''
-    ),
-    # SGLang qwen4 branch (PR #55182)
-    (
-'''        new_batch.prepare_for_extend()
+        ),
+        # SGLang v1.0.0
+        (
+    '''        new_batch.prepare_for_extend()
+
+        if self.tp_worker.model_runner.prefill_aware_swa:
+''',
+    '''        new_batch.prepare_for_extend()
+        if (
+            self.oasiskv_coordinator is not None
+            and self.chunked_req is not None
+            and self.chunked_req.extend_end is not None
+            and self.chunked_req.extend_end >= len(self.chunked_req.full_untruncated_fill_ids)
+        ):
+            _cr = self.chunked_req
+            move([_cr], self.prefill_launched_reqs)
+            new_batch.chunked_req = None
+            new_batch.contains_last_prefill_chunk = True
+
+        if self.tp_worker.model_runner.prefill_aware_swa:
+'''
+        ),
+        # SGLang qwen4 branch (PR #55182)
+        (
+    '''        new_batch.prepare_for_extend()
         self.sampler_params_pool.write(new_batch.reqs)
         self.penalty_status_pool.alloc(new_batch.reqs)
         self.penalty_status_pool.reset_history(new_batch.reqs)
 
         if self.tp_worker.model_runner.prefill_aware_swa:
 ''',
-'''        new_batch.prepare_for_extend()
+    '''        new_batch.prepare_for_extend()
         self.sampler_params_pool.write(new_batch.reqs)
         self.penalty_status_pool.alloc(new_batch.reqs)
         self.penalty_status_pool.reset_history(new_batch.reqs)
@@ -2143,17 +2689,36 @@ edit_any("managers/scheduler.py", [
 
         if self.tp_worker.model_runner.prefill_aware_swa:
 '''
-    ),
-])
-edit("managers/schedule_batch.py",
-'''    # HiSparse (engine-level coordinator ref, same across batches)
+        ),
+    ])
+    edit("managers/schedule_batch.py",
+    '''    # HiSparse (engine-level coordinator ref, same across batches)
     hisparse_coordinator: Optional[HiSparseCoordinator] = None
 ''',
-'''    # HiSparse / OasisKV (engine-level coordinator refs, same across batches)
+    '''    # HiSparse / OasisKV (engine-level coordinator refs, same across batches)
     hisparse_coordinator: Optional[HiSparseCoordinator] = None
     oasiskv_coordinator: Optional[object] = None
 ''')
-edit("managers/schedule_batch.py",
+    _sb_main_anchor = (
+        "        # Init tensors\n"
+        "        reqs = self.reqs\n"
+        "        input_ids = [r.get_extend_ids() for r in reqs]\n"
+    )
+    _sb_v1_anchor = (
+        "        # Init tensors\n"
+        "        reqs = self.reqs\n"
+        "        input_ids = [r.get_fill_ids()[r.prefix_len :] for r in reqs]\n"
+    )
+    _sb_restore_get_extend_ids = read("managers/schedule_batch.py").count(_sb_main_anchor) == 1
+    if _sb_restore_get_extend_ids:
+        # SGLang main uses r.get_extend_ids(); normalize in memory so the single edit() below
+        # remains the one source of truth (matching test_sglang_qsa.py and
+        # test_sglang_swa_prefix_cache.py parsers) and restore r.get_extend_ids() afterwards.
+        write(
+            "managers/schedule_batch.py",
+            read("managers/schedule_batch.py").replace(_sb_main_anchor, _sb_v1_anchor, 1),
+        )
+    edit("managers/schedule_batch.py",
 '''        # Init tensors
         reqs = self.reqs
         input_ids = [r.get_fill_ids()[r.prefix_len :] for r in reqs]
@@ -2278,46 +2843,48 @@ edit("managers/schedule_batch.py",
                                     )
         input_ids = [r.get_fill_ids()[r.prefix_len :] for r in reqs]
 ''')
-
-# ---- 14. invariant_checker.py: use conservation view for OasisKV so transient OS MemAvailable
-#          fluctuations do not trigger false pool-leak errors while real slab leaks (>=1 slab) do.
-_ic_path = SG / "managers/scheduler_components/invariant_checker.py"
-if _ic_path.exists():
-    _ic_src = _ic_path.read_text()
-    _ic_anchor = "        full_available = ps.full_available_size\n"
-    _ic_repl = (
-        "        full_available = ps.full_available_size\n"
-        '        if getattr(allocator, "is_oasiskv", False) or getattr(allocator, "is_oasiskv_qsa", False):\n'
-        "            full_available = allocator.conserve_available_size()\n"
-    )
-    if _ic_anchor in _ic_src:
-        assert _ic_src.count(_ic_anchor) == 1, "invariant_checker.py: unexpected duplicate anchor"
-        _ic_path.write_text(_ic_src.replace(_ic_anchor, _ic_repl, 1))
-    else:
-        # Older SGLang layout (e.g. a3f0bff5): _check_idle_pools reads ps.full_available_size directly.
-        _ic_old = "            available=ps.full_available_size,\n"
-        _ic_new = (
-            '            available=(self.token_to_kv_pool_allocator.conserve_available_size() '
-            'if (getattr(self.token_to_kv_pool_allocator, "is_oasiskv", False) '
-            'or getattr(self.token_to_kv_pool_allocator, "is_oasiskv_qsa", False)) '
-            'else ps.full_available_size),\n'
+    if _sb_restore_get_extend_ids:
+        edit(
+            "managers/schedule_batch.py",
+            "        input_ids = [r.get_fill_ids()[r.prefix_len :] for r in reqs]\n",
+            "        input_ids = [r.get_extend_ids() for r in reqs]\n",
         )
-        if _ic_old in _ic_src:
-            _ic_path.write_text(_ic_src.replace(_ic_old, _ic_new, 1))
 
-# ---- 15. models/inkling_common/attn.py: accept attention_backend == "oasiskv" while keeping
-#          ShortConv, QK-norm, log-scaling tau, and forwarding rel_logits via rel_bias=.
-_inkling_attn_path = SG / "models/inkling_common/attn.py"
-if _inkling_attn_path.exists():
-    edit("models/inkling_common/attn.py",
-'''        attention_backend = serving_attention_backend(forward_batch)
+    # ---- 14. invariant_checker.py: use conservation view for OasisKV so transient OS MemAvailable
+    #          fluctuations do not trigger false pool-leak errors while real slab leaks (>=1 slab) do.
+    #          If the file exists and its anchor drifted, fail loudly via edit_any.
+    _ic_rel = "managers/scheduler_components/invariant_checker.py"
+    if exists(_ic_rel):
+        edit_any(_ic_rel, [
+            # main / v1.0.0 / qwen4
+            (
+                "        full_available = ps.full_available_size\n",
+                "        full_available = ps.full_available_size\n"
+                '        if getattr(allocator, "is_oasiskv", False) or getattr(allocator, "is_oasiskv_qsa", False):\n'
+                "            full_available = allocator.conserve_available_size()\n",
+            ),
+            # Older SGLang layout (e.g. a3f0bff5): _check_idle_pools reads ps.full_available_size directly.
+            (
+                "            available=ps.full_available_size,\n",
+                '            available=(self.token_to_kv_pool_allocator.conserve_available_size() '
+                'if (getattr(self.token_to_kv_pool_allocator, "is_oasiskv", False) '
+                'or getattr(self.token_to_kv_pool_allocator, "is_oasiskv_qsa", False)) '
+                'else ps.full_available_size),\n',
+            ),
+        ])
+
+    # ---- 15. models/inkling_common/attn.py: accept attention_backend == "oasiskv" while keeping
+    #          ShortConv, QK-norm, log-scaling tau, and forwarding rel_logits via rel_bias=.
+    if exists("models/inkling_common/attn.py"):
+        edit("models/inkling_common/attn.py",
+    '''        attention_backend = serving_attention_backend(forward_batch)
         assert attention_backend in ("fa4", "triton")
 ''',
-'''        attention_backend = serving_attention_backend(forward_batch)
+    '''        attention_backend = serving_attention_backend(forward_batch)
         assert attention_backend in ("fa4", "triton", "oasiskv")
 ''')
-    edit("models/inkling_common/attn.py",
-'''            if fa4:
+        edit("models/inkling_common/attn.py",
+    '''            if fa4:
                 attn_output = self.attn(
                     q,
                     k,
@@ -2330,7 +2897,7 @@ if _inkling_attn_path.exists():
                 )
             else:
 ''',
-'''            if fa4:
+    '''            if fa4:
                 attn_output = self.attn(
                     q,
                     k,
@@ -2354,12 +2921,11 @@ if _inkling_attn_path.exists():
             else:
 ''')
 
-# ---- 16. arg_groups/model_hook.py: allow "oasiskv" in model-specific attention backend allowlists
-#          (GptOssForCausalLM, Gemma4*, Llama4*, Exaone4*).
-_model_hook_path = SG / "arg_groups/model_hook.py"
-if _model_hook_path.exists():
-    edit("arg_groups/model_hook.py",
-'''            supported_backends = [
+    # ---- 16. arg_groups/model_hook.py: allow "oasiskv" in model-specific attention backend allowlists
+    #          (GptOssForCausalLM, Gemma4*, Llama4*, Exaone4*).
+    if exists("arg_groups/model_hook.py"):
+        edit("arg_groups/model_hook.py",
+    '''            supported_backends = [
                 "triton",
                 "trtllm_mha",
                 "fa3",
@@ -2370,7 +2936,7 @@ if _model_hook_path.exists():
                 "aiter",
             ]
 ''',
-'''            supported_backends = [
+    '''            supported_backends = [
                 "triton",
                 "trtllm_mha",
                 "fa3",
@@ -2382,19 +2948,19 @@ if _model_hook_path.exists():
                 "oasiskv",
             ]
 ''')
-    edit("arg_groups/model_hook.py",
-'''        accepted_backends = gemma4_attention_backends()
+        edit("arg_groups/model_hook.py",
+    '''        accepted_backends = gemma4_attention_backends()
         assert (
             prefill_backend in accepted_backends and decode_backend in accepted_backends
         ), (
 ''',
-'''        accepted_backends = (*gemma4_attention_backends(), "oasiskv")
+    '''        accepted_backends = (*gemma4_attention_backends(), "oasiskv")
         assert (
             prefill_backend in accepted_backends and decode_backend in accepted_backends
         ), (
 ''')
-    edit("arg_groups/model_hook.py",
-'''        assert attention_backend in {
+        edit("arg_groups/model_hook.py",
+    '''        assert attention_backend in {
             "fa3",
             "aiter",
             "triton",
@@ -2403,7 +2969,7 @@ if _model_hook_path.exists():
             "intel_xpu",
         }, (
 ''',
-'''        assert attention_backend in {
+    '''        assert attention_backend in {
             "fa3",
             "aiter",
             "triton",
@@ -2413,21 +2979,34 @@ if _model_hook_path.exists():
             "oasiskv",
         }, (
 ''')
-    edit("arg_groups/model_hook.py",
-'''            accepted_backends = ["fa3", "triton", "trtllm_mha"]
+        edit_any("arg_groups/model_hook.py", [
+            # SGLang main (includes intel_xpu)
+            (
+    '''            accepted_backends = ["fa3", "triton", "trtllm_mha", "intel_xpu"]
             attention_backend = resolved_view(server_args).attention_backend
 ''',
-'''            accepted_backends = ["fa3", "triton", "trtllm_mha", "oasiskv"]
+    '''            accepted_backends = ["fa3", "triton", "trtllm_mha", "intel_xpu", "oasiskv"]
             attention_backend = resolved_view(server_args).attention_backend
-''')
+'''
+            ),
+            # SGLang v1.0.0 / qwen4 branch (PR #55182)
+            (
+    '''            accepted_backends = ["fa3", "triton", "trtllm_mha"]
+            attention_backend = resolved_view(server_args).attention_backend
+''',
+    '''            accepted_backends = ["fa3", "triton", "trtllm_mha", "oasiskv"]
+            attention_backend = resolved_view(server_args).attention_backend
+'''
+            ),
+        ])
 
-# ---- 17. Native QSA Phase-2: MTP NEXTN draft pool/backend wiring + QSA prefix cache hooks
-edit("mem_cache/kv_cache_configurator.py",
-'''        # Initialize token_to_kv_pool_allocator
+    # ---- 17. Native QSA Phase-2: MTP NEXTN draft pool/backend wiring + QSA prefix cache hooks
+    edit("mem_cache/kv_cache_configurator.py",
+    '''        # Initialize token_to_kv_pool_allocator
         need_sort = get_disagg().disaggregation_mode in ("decode", "prefill")
         if token_to_kv_pool_allocator is None:
 ''',
-'''        # Initialize token_to_kv_pool_allocator
+    '''        # Initialize token_to_kv_pool_allocator
         need_sort = get_disagg().disaggregation_mode in ("decode", "prefill")
         if (
             token_to_kv_pool_allocator is not None
@@ -2459,12 +3038,12 @@ edit("mem_cache/kv_cache_configurator.py",
         if token_to_kv_pool_allocator is None:
 ''')
 
-edit("speculative/draft_utils.py",
-'''        # The draft is full-attention only: give it a QSA backend of its own
+    edit("speculative/draft_utils.py",
+    '''        # The draft is full-attention only: give it a QSA backend of its own
         # instead of the hybrid wrapper whose linear side has no draft layers.
         backend = QwenSparseAttnBackend(self.draft_model_runner)
 ''',
-'''        # The draft is full-attention only: give it a QSA backend of its own
+    '''        # The draft is full-attention only: give it a QSA backend of its own
         # instead of the hybrid wrapper whose linear side has no draft layers.
         if getattr(
             getattr(self.draft_model_runner.token_to_kv_pool, "full_kv_pool", None),
@@ -2478,13 +3057,13 @@ edit("speculative/draft_utils.py",
             backend = QwenSparseAttnBackend(self.draft_model_runner)
 ''')
 
-edit("layers/attention/qwen_sparse_attn_backend.py",
-'''        self.attn_backends = [
+    edit("layers/attention/qwen_sparse_attn_backend.py",
+    '''        self.attn_backends = [
             QwenSparseAttnBackend(model_runner)
             for _ in range(speculative_num_steps - 1)
         ]
 ''',
-'''        _qsa_backend_cls = QwenSparseAttnBackend
+    '''        _qsa_backend_cls = QwenSparseAttnBackend
         if getattr(
             getattr(model_runner.token_to_kv_pool, "full_kv_pool", None),
             "is_oasiskv_qsa",
@@ -2499,11 +3078,11 @@ edit("layers/attention/qwen_sparse_attn_backend.py",
         ]
 ''')
 
-edit("managers/scheduler.py",
-'''        if envs.SGLANG_DISABLE_OVERLAP_AFTER_PREFILL.get():
+    edit("managers/scheduler.py",
+    '''        if envs.SGLANG_DISABLE_OVERLAP_AFTER_PREFILL.get():
             if self.require_mlp_sync:
 ''',
-'''        if envs.SGLANG_DISABLE_OVERLAP_AFTER_PREFILL.get() or (
+    '''        if envs.SGLANG_DISABLE_OVERLAP_AFTER_PREFILL.get() or (
             self.oasiskv_coordinator is not None
             and getattr(self.oasiskv_coordinator, "is_oasiskv_qsa", False)
             and getattr(self.oasiskv_coordinator, "cache_mode", "off") != "off"
@@ -2511,12 +3090,12 @@ edit("managers/scheduler.py",
             if self.require_mlp_sync:
 ''')
 
-edit("managers/scheduler_components/batch_result_processor.py",
-'''                    skip_stream_req = req
+    edit("managers/scheduler_components/batch_result_processor.py",
+    '''                    skip_stream_req = req
 
                     # Incrementally update input logprobs.
 ''',
-'''                    skip_stream_req = req
+    '''                    skip_stream_req = req
                     if (
                         self.oasiskv_coordinator is not None
                         and getattr(self.oasiskv_coordinator, "is_oasiskv_qsa", False)
@@ -2537,4 +3116,60 @@ edit("managers/scheduler_components/batch_result_processor.py",
                     # Incrementally update input logprobs.
 ''')
 
-print("wiring applied")
+    _validate_destination_paths(SG, list(staged), sglang_root=sglang_root)
+    return staged
+
+
+def apply_wiring(
+    sglang_root: Path,
+    src_dir: Optional[str] = None,
+    *,
+    check: bool = False,
+) -> List[str]:
+    """Validate all OasisKV SGLang edits and destination paths in memory before writing.
+
+    Zero files are written if any source, partial-wiring, anchor, or destination-path
+    check fails. When ``check`` is True (CLI ``--check`` / ``--dry-run``), validates
+    without modifying disk. Writes use per-file atomic ``os.replace`` (not a cross-file
+    filesystem transaction). Returns the staged relative paths.
+    """
+    root = Path(sglang_root)
+    sg = root / "python/sglang/srt"
+    src = _resolve_src(src_dir)
+    print(f"OasisKV SGLang sources: {src}")
+    staged = _plan_wiring(sg, src, sglang_root=root)
+    paths = sorted(staged)
+    if check:
+        print(f"preflight ok: {len(paths)} files validated (no files written)")
+        return paths
+    for rel in paths:
+        _write_file_atomic(sg / rel, staged[rel])
+    print(f"wiring applied ({len(paths)} files written)")
+    return paths
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    parser = argparse.ArgumentParser(
+        description="Apply OasisKV wiring to an SGLang checkout with atomic in-memory preflight."
+    )
+    parser.add_argument("sglang_checkout", help="Path to SGLang repository root.")
+    parser.add_argument(
+        "oasiskv_src_dir",
+        nargs="?",
+        default=None,
+        help="Optional path to OasisKV SGLang source directory.",
+    )
+    parser.add_argument(
+        "--check",
+        "--dry-run",
+        dest="check",
+        action="store_true",
+        help="Validate all sources and anchors in memory without writing any files.",
+    )
+    args = parser.parse_args(argv)
+    apply_wiring(Path(args.sglang_checkout), args.oasiskv_src_dir, check=args.check)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

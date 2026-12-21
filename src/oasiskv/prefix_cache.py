@@ -55,6 +55,10 @@ _DTYPE_TO_NAME: dict[torch.dtype, str] = {
     torch.int64: "int64",
     torch.bool: "bool",
 }
+for _fp8_name in ("float8_e4m3fn", "float8_e4m3fnuz", "float8_e5m2", "float8_e5m2fnuz"):
+    _fp8_dt = getattr(torch, _fp8_name, None)
+    if isinstance(_fp8_dt, torch.dtype):
+        _DTYPE_TO_NAME[_fp8_dt] = _fp8_name
 _NAME_TO_DTYPE: dict[str, torch.dtype] = {v: k for k, v in _DTYPE_TO_NAME.items()}
 
 CacheTier = Literal["ram", "nvme"]
@@ -298,8 +302,16 @@ class OasisKVSnapshot:
             seq_len=new_seq_len,
             n_blocks=n_blocks,
             config_sig=dict(self.config_sig),
-            host_k=self.host_k[:, :, :n_blocks].contiguous().clone(),
-            host_v=self.host_v[:, :, :n_blocks].contiguous().clone(),
+            host_k=(
+                self.host_k[:, :, :n_blocks].contiguous().clone()
+                if self.host_k.ndim >= 3
+                else self.host_k.clone()
+            ),
+            host_v=(
+                self.host_v[:, :, :n_blocks].contiguous().clone()
+                if self.host_v.ndim >= 3
+                else self.host_v.clone()
+            ),
             host_k_scale=self.host_k_scale[:, :, :n_blocks].contiguous().clone() if self.host_k_scale is not None else None,
             host_v_scale=self.host_v_scale[:, :, :n_blocks].contiguous().clone() if self.host_v_scale is not None else None,
             index_tensors=new_idx,

@@ -185,7 +185,8 @@ def _run_concurrent_batch(
         comp = int(meta.get("completion_tokens") or 0)
         verify_ct = meta.get("spec_verify_ct")
         accept_len = (comp / verify_ct) if (verify_ct and verify_ct > 0) else None
-        decode_s = max(dt - ttft, 1e-6)
+        raw_decode_s = dt - ttft
+        decode_s = max(raw_decode_s, 1e-6)
         decode_tok_s = max(comp - 1, 0) / decode_s if comp > 1 else 0.0
         return {
             "idx": idx,
@@ -200,6 +201,7 @@ def _run_concurrent_batch(
             "decode_s": round(decode_s, 3),
             "decode_tok_s": round(decode_tok_s, 2),
             "e2e_latency_s": round(dt, 3),
+            "_raw_decode_s": raw_decode_s,
         }
 
     t_start = time.monotonic()
@@ -223,6 +225,27 @@ def _run_concurrent_batch(
     ttfts = [r["ttft_s"] for r in results]
     dec_rates = [r["decode_tok_s"] for r in results]
     acc_lens = [r["accept_len"] for r in results if r["accept_len"] is not None]
+    # Honest primary throughput metrics use full batch wall time so overlapping waves and
+    # staggered TTFTs cannot inflate decode rates (unlike summing per-request rates or
+    # dividing all generated tokens by wall_s - max_ttft_s).
+    safe_wall_s = wall_s if wall_s > 0.0 else 0.0
+    agg_completed_tok_s = (total_comp / safe_wall_s) if safe_wall_s > 0.0 else 0.0
+    e2e_total_tok_s = ((total_prompt + total_comp) / safe_wall_s) if safe_wall_s > 0.0 else 0.0
+    post_last_ttft_s = wall_s - max(ttfts, default=0.0)
+    # Single-stream decode rate requires exactly 1 submitted and 1 successful request,
+    # using that request's own unrounded decode interval (dt - ttft).
+    if len(prompts) == 1 and len(results) == 1 and not errors:
+        r0 = results[0]
+        r0_comp = int(r0.get("completion_tokens") or 0)
+        r0_dec_s = float(r0.get("_raw_decode_s", 0.0))
+        single_stream_decode_tok_s = (
+            round((r0_comp - 1) / r0_dec_s, 2) if r0_comp > 1 and r0_dec_s > 0.0 else None
+        )
+    else:
+        single_stream_decode_tok_s = None
+    clean_samples = [{k: v for k, v in r.items() if not k.startswith("_")} for r in results[:4]]
+    dep_sum_dec = round(sum(dec_rates), 2)
+    dep_post_last = round(total_comp / post_last_ttft_s, 2) if post_last_ttft_s > 0.0 else None
     return {
         "batch_size": len(prompts),
         "completed": len(results),
@@ -230,18 +253,27 @@ def _run_concurrent_batch(
         "exact_passkeys": n_exact,
         "total_prompt_tokens": total_prompt,
         "total_completion_tokens": total_comp,
-        "wall_s": round(wall_s, 3),
+        "total_generated_tokens": total_comp,
+        "wall_s": round(safe_wall_s, 3),
+        "wall_time_s": round(safe_wall_s, 3),
         "mean_ttft_s": round(sum(ttfts) / max(len(ttfts), 1), 3),
         "max_ttft_s": round(max(ttfts, default=0.0), 3),
         "mean_req_decode_tok_s": round(sum(dec_rates) / max(len(dec_rates), 1), 2),
-        "pure_concurrent_decode_tok_s": round(sum(dec_rates), 2),
-        "post_prefill_decode_tok_s": round(
-            total_comp / max(wall_s - max(ttfts, default=0.0), 1e-6), 2
-        ),
-        "agg_gen_tok_s": round(total_comp / max(wall_s, 1e-6), 2),
+        # Primary wall-time aggregate throughput metrics (prefill/TTFT separated above).
+        "agg_completed_tok_s": round(agg_completed_tok_s, 2),
+        "e2e_total_tok_s": round(e2e_total_tok_s, 2),
+        "single_stream_decode_tok_s": single_stream_decode_tok_s,
+        # Deprecated alias kept for compatibility with existing JSON readers (equals agg_completed_tok_s).
+        "agg_gen_tok_s": round(agg_completed_tok_s, 2),
+        # Deprecated diagnostic fields (may overstate throughput across overlapping waves;
+        # legacy names retained as compatibility aliases; prefer agg_completed_tok_s and e2e_total_tok_s).
+        "deprecated_overlapping_sum_req_decode_tok_s": dep_sum_dec,
+        "deprecated_post_last_ttft_tok_s": dep_post_last,
+        "pure_concurrent_decode_tok_s": dep_sum_dec,
+        "post_prefill_decode_tok_s": dep_post_last,
         "mean_accept_len": round(sum(acc_lens) / len(acc_lens), 3) if acc_lens else None,
         "peak_vram_mib": peak_mem["mib"],
-        "samples": results[:4],
+        "samples": clean_samples,
     }
 
 
@@ -803,8 +835,10 @@ print(json.dumps({
             if run_b16:
                 res["batch_16x64k"] = _run_concurrent_batch(port, batch_16x64, max_new_tokens=512, ignore_eos=True)
                 print(
-                    f"[{arm_name}] batch_16x64k: wall={res['batch_16x64k']['wall_s']}s "
+                    f"[{arm_name}] batch_16x64k: wall={res['batch_16x64k']['wall_time_s']}s "
                     f"max_ttft={res['batch_16x64k']['max_ttft_s']}s "
+                    f"agg_completed={res['batch_16x64k']['agg_completed_tok_s']} tok/s "
+                    f"e2e_total={res['batch_16x64k']['e2e_total_tok_s']} tok/s "
                     f"exact={res['batch_16x64k']['exact_passkeys']}/16 "
                     f"acc={res['batch_16x64k']['mean_accept_len']} "
                     f"peak_vram={res['batch_16x64k']['peak_vram_mib']} MiB",

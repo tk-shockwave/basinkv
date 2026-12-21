@@ -12,9 +12,9 @@ This directory holds BasinKV's three serving-engine integrations. All three shar
 
 | Engine | Upstream version | Enforced by |
 |---|---|---|
-| `llama.cpp` | `ca123ba76311290ec6ab041dd2058fed8d9f03d2` | `PINNED_COMMIT` in [`llamacpp/apply_llamacpp_wiring.py`](llamacpp/apply_llamacpp_wiring.py) |
-| SGLang | `v1.0.0` (`168f85b3a1d85935da845cef2dd7fdd777329db1`) + `qwen4` PR `#55182` (`b69214f35e86050e9e7663fefb0836c2b630b323` / `lmsysorg/sglang:qwen4`) | Exact-anchor asserts in [`sglang/apply_wiring.py`](sglang/apply_wiring.py) |
-| vLLM V1 | No fork; live-verified on `v0.19.1` and `v0.34.0` (`SupportsHMA`) | n/a |
+| `llama.cpp` | `b13581` (`50283ac0e2d0eb3ff3b7b12cbf24cb46ffad9abb`) | `PINNED_COMMIT` in [`llamacpp/apply_llamacpp_wiring.py`](llamacpp/apply_llamacpp_wiring.py) |
+| SGLang | `v1.0.0` (`168f85b3a1d85935da845cef2dd7fdd777329db1`), `qwen4` PR `#55182` (`b69214f35e86050e9e7663fefb0836c2b630b323` / `lmsysorg/sglang:qwen4`), and `main` (`d0cf3831f4149171c499516f53b4c0cb53a912db`) | `PINNED_COMMIT` + exact-anchor preflight (`--check`) in [`sglang/apply_wiring.py`](sglang/apply_wiring.py) |
+| vLLM V1 | No fork; live-verified on `v0.19.1`, `v0.34.0` (`SupportsHMA`), and post-`v0.35.0` nightly `0.35.0rc1.dev499+gf07ca0633` / PR `#71659` (`Qwen4-35B-A3B` QSA Mode 1) | n/a |
 
 ## Precision tiers (all engines)
 
@@ -30,7 +30,7 @@ Code defaults differ per engine and are not the quality preset (for example vLLM
 
 | Capability | [`llamacpp/`](llamacpp/README.md) | [`sglang/`](sglang/README.md) | [`vllm/`](vllm/README.md) Mode 1 (`OasisKVConnector`) | [`vllm/`](vllm/README.md) Mode 2 (`OasisVllmAttentionBackend`) |
 |---|---|---|---|---|
-| **Upstream fork / patch required?** | Yes: pinned `llamacpp_wiring.patch` (`15dd330d5`) | Yes: exact-anchor `apply_wiring.py` (`v1.0.0` + `qwen4` PR `#55182`) | **None (zero-fork plugin, verified on v0.19.1 & v0.34.0)** | Minimal 3-hook V1 patch (documented in `vllm/README.md`) |
+| **Upstream fork / patch required?** | Yes: pinned `llamacpp_wiring.patch` (`b13581` / `50283ac0e`) | Yes: exact-anchor `apply_wiring.py` (`v1.0.0` + `qwen4` PR `#55182` + `main` `d0cf3831`) | **None (zero-fork plugin, verified on `v0.19.1`, `v0.34.0`, and post-`v0.35.0` nightly `0.35.0rc1.dev499+gf07ca0633` / PR `#71659`)** | Minimal 3-hook V1 patch (documented in `vllm/README.md`) |
 | **O(1) GPU KV VRAM (`W`-page cap)** | Yes (contiguous hot slab, unmodified `ggml_flash_attn_ext`) | Yes (`OasisMHATokenToKVPool`, FlashInfer HND TC) | No (uses vLLM GPU pool; offloads prefix cache to RAM/NVMe) | Yes (reuses `OasisMHATokenToKVPool` + FlashInfer HND) |
 | **`cache_mode` (`off \| ram \| nvme \| mixed`)** | All 4 in `llama-server` (`OKVS1` v2/v3 prompt cache + O(1) fast-save) | All 4 (`OKVP1` + block sub-prefix + session spill, including paged `SWAKVPool` SWA hybrids; `off` only on `swa_req_ring` / Inkling 2 `rel_extent > 0`) | All 4 (`OKVP1` + HMA `g0..gN` + TP/PP read-only observer rescan) | All 4 (`OKVP1` + Tier-3 `spill_session` / `restore_session`) |
 | **`pcie_quant` (`none \| int8 \| wht_int4`)** | `int8`, `wht_int4` (`--oasiskv-kv-quant`) | `none`, `int8`, `wht_int4` | `none`, `int8`, `wht_int4` | `none`, `int8`, `wht_int4` |
@@ -39,7 +39,7 @@ Code defaults differ per engine and are not the quality preset (for example vLLM
 | **SWA Hybrids & `D = 512` (Gemma 4 31B/26B-A4B, Gemma 2/3, gpt-oss)** | Yes (Live-Verified; `llama_kv_cache_iswa`, shared `ne[2]=1` mask, `D = 512` Quest/Sphere/WHT-INT4) | Yes (Live-Verified; `SWAKVPool`, `OasisSWATokenToKVPoolAllocator`, `scaling=1.0`, `logit_cap`, `sinks`, `D = 512`) | Yes (Live-Verified `SupportsHMA` on `v0.34.0`: `Gemma 3 4B`, `Gemma 4 26B-A4B`, 4D `[B, H, N, C]` views) | Yes (SWA, `sinks`, `logits_soft_cap`, `D = 512`, `scaling = 1.0`, `layer_id_map`, 4D SWA unpacking) |
 | **Shared-KV Tail Layers (`Gemma 4 E4B/E2B`)** | Yes (Live-Verified on `E4B`; `layer_kv_source` aliasing + `OKVS1` v3) | Yes (Live-Verified on `E4B`; deduplicated `layer_kv_source` aliasing) | Architecturally Supported (`SupportsHMA`) | Planned |
 | **Looped ShortConv + SWA + Rel-Bias (Inkling 2 Mini)** | Yes (Live-Verified; `llama_memory_hybrid_iswa_rel`, `hot_rel_pos`, auto `local_blocks >= 65`) | Wired & Kernel-Tested (`InklingShortConvHybridAttnBackend` + `rel_bias`, auto `local_blocks >= 65`) | N/A | N/A |
-| **Native QSA Hybrids (`Qwen4-35B-A3B`)** | Yes (Live-Verified on A100/L4 CUDA & MI300X ROCm API v12; Metal QSA API v11 emulator-verified; `OKQ1` + `mtmd`) | Yes (Live-Verified on H100 `lmsysorg/sglang:qwen4`: `OasisQSAFullKVPool` + `OasisQSAAttnBackend`, async prefill prefetch, Vision, combined `NEXTN` MTP + `OKQ2` RAM/NVMe cache, `TP > 1` consensus, `B = 32 x 64K`) | Planned (waiting on `v0.35.0` Qwen4 release) | Planned |
+| **Native QSA Hybrids (`Qwen4-35B-A3B`)** | Yes (Live-Verified on A100/L4 CUDA & MI300X ROCm paired v12; compact QSA `kv_rows` on CUDA SM >= 75 since v12, HIP and Metal run QSA without it; ABI v13 extends prefill-scratch release to all modes; Metal QSA emulator-verified; `OKQ1` + `mtmd`) | Yes (Live-Verified on H100 `lmsysorg/sglang:qwen4`: `OasisQSAFullKVPool` + `OasisQSAAttnBackend`, async prefill prefetch, Vision, combined `NEXTN` MTP + `OKQ2` RAM/NVMe cache, `TP > 1` consensus, `B = 32 x 64K`) | **Live-Verified** (post-`v0.35.0` nightly `0.35.0rc1.dev499+gf07ca0633` / PR `#71659`, `okvp1_hma_v3`, `fp8/none`, `fp8/int8`, `fp8/wht_int4`, `bf16/none`, `trust_remote_code=True`) | Planned |
 | **MTP / Speculative Decoding** | Yes (Live-Verified on A100): `--spec-type draft-mtp`, `draft-simple`, `draft-eagle3`, `draft-dflash`, `ngram-*` via O(1)-VRAM sparse verify + `seq_rm`/`mem_recr` rollback (`-np 1..256`, CUDA/HIP & Metal; `Gemma4Assistant` rejected) | Yes: Hybrid `NEXTN` MTP + static draft ring + FlashInfer verify (linear only, needs `--max-running-requests`) | Supported by upstream vLLM | Planned (follows SGLang verify path) |
 | **CUDA Graphs** | Full decode CUDA graphs (`-np 1`, `use_uva_ == true`, 0 invalidations); parallel slots (`-np > 1`) batch decode on `ne[3]` via stock `ggml_flash_attn_ext` | Full decode + verify CUDA graphs | `PIECEWISE` (`requires_piecewise_for_cudagraph() == True`) | `UNIFORM_SINGLE_TOKEN_DECODE` (full layers; `NEVER` on SWA) |
 | **Multi-User Concurrency** | Parallel slots (`-np 1..256`, unified `-kvu` & `--no-kv-unified`, lazy per-slot host alloc; live-verified `-np 4` on `Gemma 4 E4B`) | Full batched ragged serving (`B = 16 x 64K = 1.024M` verified) | Full vLLM V1 continuous batching + TP/PP | Full vLLM V1 continuous batching |
@@ -55,7 +55,7 @@ Flag reference, architecture, memory budgets, and current limits: [`llamacpp/REA
 
 ```bash
 git clone https://github.com/ggml-org/llama.cpp.git /tmp/llama.cpp
-git -C /tmp/llama.cpp checkout ca123ba76311290ec6ab041dd2058fed8d9f03d2
+git -C /tmp/llama.cpp checkout 50283ac0e2d0eb3ff3b7b12cbf24cb46ffad9abb
 
 # Dry run: check that the patch applies cleanly
 python3 integrations/llamacpp/apply_llamacpp_wiring.py /tmp/llama.cpp --check-only
@@ -88,6 +88,9 @@ Launch presets and the full `--oasiskv-config` key reference: [`sglang/README.md
 git clone https://github.com/sgl-project/sglang.git /tmp/sglang
 git -C /tmp/sglang checkout 168f85b3a1d85935da845cef2dd7fdd777329db1   # SGLang v1.0.0 (or branch `qwen4` / `lmsysorg/sglang:qwen4` for Qwen4-35B-A3B)
 pip install -e /tmp/sglang/python
+
+# Dry-run preflight (zero files written on drift or mismatch)
+python3 integrations/sglang/apply_wiring.py /tmp/sglang integrations/sglang --check
 
 # Copy the BasinKV SGLang modules and apply exact-anchor hook edits (fails loudly on drift)
 python3 integrations/sglang/apply_wiring.py /tmp/sglang integrations/sglang
@@ -136,6 +139,7 @@ Notes for live runs:
 - Set `pcie_quant` and `cache_mode` explicitly; the code defaults are `wht_int4` and `"ram"`.
 - Single-rank `cache_mode="ram"` needs `VLLM_ENABLE_V1_MULTIPROCESSING=0` so the scheduler and worker share the process-local RAM LRU. Multi-process TP/PP should use `"nvme"` or `"mixed"`, which shard `.okvp1` files under `<prefix_cache_dir>/tp<r>_pp<p>/`.
 - Gemma 3 / Gemma 4 multi-group (Full + SWA) caching uses `SupportsHMA` and is verified on vLLM `0.34.0`.
+- `Qwen4-35B-A3B` QSA Mode 1 (`okvp1_hma_v3`) requires post-`v0.35.0` nightly `0.35.0rc1.dev499+gf07ca0633` / `main` including PR `#71659` and detached `mamba_prefill_checkpoints` exports (stock `v0.35.0` lacks `Qwen4MoeForConditionalGeneration` registration), plus `--trust-remote-code` (`trust_remote_code=True`) for `Qwen4Tokenizer`; `calculate_kv_scales=True` with FP8 KV is rejected at init. See [`vllm/README.md`](vllm/README.md).
 - `OasisKVConnector.requires_piecewise_for_cudagraph()` returns `True`, so vLLM selects `PIECEWISE` CUDA graphs automatically.
 
 ### Live GPU and mock smoke harness (`benchmarks/oasiskv/bench_vllm_live.py`)

@@ -23,8 +23,8 @@ Long-context serving hits a memory wall because the KV cache grows linearly with
 
 | Goal | Engine | How it attaches | Starting preset | Guide |
 |---|---|---|---|---|
-| **Local long context (64K to 256K+)** on 24 GB to 80 GB GPUs (`-np 1..256`) | `llama.cpp` | Pinned wiring patch (`15dd330d5`) | `--oasiskv-index quest --oasiskv-alpha 0.25 --oasiskv-kv-quant int8 --oasiskv-cap 8` | [`integrations/llamacpp/`](integrations/llamacpp/README.md) |
-| **Multi-user serving** at high concurrency, optional `NEXTN` MTP, Native QSA (`Qwen4-35B-A3B`), and cold sparse prefill | SGLang | Exact-anchor installer `apply_wiring.py` (`v1.0.0` + `qwen4` PR `#55182`) | `"pcie_quant": "int8"`, `"index_quant": "int8"`, `"quest_alpha": 0.25`, `"transfer_cap_c": 16` | [`integrations/sglang/`](integrations/sglang/README.md) |
+| **Local long context (64K to 256K+)** on 24 GB to 80 GB GPUs (`-np 1..256`) | `llama.cpp` | Pinned wiring patch (`b13581` / `50283ac0e`) | `--oasiskv-index quest --oasiskv-alpha 0.25 --oasiskv-kv-quant int8 --oasiskv-cap 8` | [`integrations/llamacpp/`](integrations/llamacpp/README.md) |
+| **Multi-user serving** at high concurrency, optional `NEXTN` MTP, Native QSA (`Qwen4-35B-A3B`), and cold sparse prefill | SGLang | Exact-anchor installer `apply_wiring.py` (`v1.0.0`, `qwen4` PR `#55182`, `main` `d0cf3831`) | `"pcie_quant": "int8"`, `"index_quant": "int8"`, `"quest_alpha": 0.25`, `"transfer_cap_c": 16` | [`integrations/sglang/`](integrations/sglang/README.md) |
 | **RAM/NVMe prefix caching** on unmodified `vllm serve` | vLLM V1 | Out-of-tree `KVConnectorBase_V1` plugin (Mode 1) | `"cache_mode": "mixed"`, `"pcie_quant": "int8"` | [`integrations/vllm/`](integrations/vllm/README.md) |
 
 Precision in one paragraph: **`int8` host KV with Quest `int8` (`alpha = 0.25`)** is the quality default for sparse decode. It matched uncompressed BF16 runner-up logit margins in our H100 ablation while halving host RAM and PCIe traffic. Switch to **`wht_int4` host KV with `SphereIndex` (`sphere_int4`, `beta = 0.10`)** when host RAM, NVMe, or GPU index VRAM is the bottleneck (`1.97x` smaller host KV, `3.82x` smaller GPU index). SGLang and vLLM also accept lossless BF16 (`"pcie_quant": "none"`). On pure full-attention models with 32+ layers (`Qwen3-8B`, Llama 3), raise the working set to `4096` tokens. Full tradeoffs: [`docs/TINKERING_AND_TUNING.md`](docs/TINKERING_AND_TUNING.md#3-knobs-tradeoffs--tuning-matrix).
@@ -36,9 +36,9 @@ Precision in one paragraph: **`int8` host KV with Quest `int8` (`alpha = 0.25`)*
 | Platform / GPU backend | `llama.cpp` | SGLang | vLLM V1 (Mode 1) | Extent & notes |
 |---|---|---|---|---|
 | **Linux + NVIDIA CUDA** (`sm_75` to `sm_120`) | **Live-verified** | **Live-verified** | **Live-verified** | Primary target. Full sparse offload, UVA + non-UVA staging fallback, CUDA graphs, `-np 1..256`, `OKVS1`/`OKVP1` RAM/NVMe caches, and native MTP / speculative decoding in both `llama.cpp` (`draft-mtp`, `ngram-*`, etc.) and SGLang (`NEXTN`). Verified on T4, L4, A100, and H100. |
-| **macOS + Apple Silicon (Metal)** | **Live-verified** (QSA emulator-verified) | Not supported | Not supported | Native `ggml-metal` backend (`-DGGML_METAL=ON -DGGML_METAL_EMBED_LIBRARY=ON`), unified memory, F16 KV, `Quest+INT8`, `Sphere+WHT4`, `-np 1..256`, `OKVS1`/`OKQ1` prompt cache, sparse MTP verify, and 27 MSL 2.4 QSA kernels (API v11, `<= 24,576 B` TG mem). Standard Metal live-verified on Apple Silicon (`llama-cli` + `llama-server -np 4`, 6,204/6,204 tests); QSA + `OKQ1` verified in CPU MSL emulator (`20/20` tests, `6,178+` checks, 0 failures; bare-metal Apple7+ QSA run pending). |
+| **macOS + Apple Silicon (Metal)** | **Live-verified** (QSA emulator-verified) | Not supported | Not supported | Native `ggml-metal` backend (`-DGGML_METAL=ON -DGGML_METAL_EMBED_LIBRARY=ON`), unified memory, F16 KV, `Quest+INT8`, `Sphere+WHT4`, `-np 1..256`, `OKVS1`/`OKQ1` prompt cache, sparse MTP verify, and 27 MSL 2.4 QSA kernels (API v13, `<= 24,576 B` TG mem, QSA without compact `kv_rows`). Standard Metal live-verified on Apple Silicon (`llama-cli` + `llama-server -np 4`, 6,204/6,204 tests); QSA + `OKQ1` verified in CPU MSL emulator (`20/20` tests, `6,178+` checks, 0 failures; bare-metal Apple7+ QSA run pending). |
 | **Windows + NVIDIA CUDA (MSVC)** | **Experimental** | Not supported | Not supported | Uses the same CUDA core (`oasiskv_ggml_cuda.cu`, no POSIX-only APIs; MSVC `<stdexcept>` header fix included). Not yet CI-tested or benchmarked by us on Windows; bug reports welcome. |
-| **Linux + AMD ROCm / HIP** (`gfx90a`, `gfx942`, `gfx1100`, `gfx1151`, `gfx1201`) | **Live-verified** (`MI300X gfx942`) | Not supported | Not supported | Live-verified on real AMD Instinct MI300X (`gfx942`, ROCm 7.15, API v12): 20/20 standalone HIP tests pass (UVA & non-UVA), same-prompt paired `Qwen4-35B-A3B` 256K hits **`89.8 t/s`** (`INT8`, **`+14.7%` vs stock**) and **`90.3 t/s`** (`WHT-INT4`, **`+15.3%` vs stock**), `5,167 t/s` MFMA+sparse-FA prefill, `-7.0 GiB` VRAM, `108.2 t/s` 64K MTP (`-8.8 GiB`), and paired 16K `OKQ1` RAM (`24.5x`) / NVMe (`4.0x-4.9x` wall incl. disk I/O). Compile-verified across all 5 wave64/wave32 targets with zero warnings and zero QSA spills. |
+| **Linux + AMD ROCm / HIP** (`gfx90a`, `gfx942`, `gfx1100`, `gfx1151`, `gfx1201`) | **Live-verified** (`MI300X gfx942`) | Not supported | Not supported | Live-verified on real AMD Instinct MI300X (`gfx942`, ROCm 7.15, measured at `15dd330`, API v12): 20/20 standalone HIP tests pass (UVA & non-UVA), same-prompt paired `Qwen4-35B-A3B` 256K hits **`89.8 t/s`** (`INT8`, **`+14.7%` vs stock**) and **`90.3 t/s`** (`WHT-INT4`, **`+15.3%` vs stock**), `5,167 t/s` MFMA+sparse-FA prefill, `-7.0 GiB` VRAM, `108.2 t/s` 64K MTP (`-8.8 GiB`), and paired 16K `OKQ1` RAM (`24.5x`) / NVMe (`4.0x-4.9x` wall incl. disk I/O). Current API v13 runs QSA on HIP without compact `kv_rows` (CUDA SM >= 75 only). |
 | **Vulkan / SYCL / CPU-only** | Not supported | Not supported | Not supported | Rejected at init (`--oasiskv` requires a CUDA, HIP, or Metal GPU backend). |
 
 ---
@@ -49,7 +49,7 @@ Precision in one paragraph: **`int8` host KV with Quest `int8` (`alpha = 0.25`)*
 
 ```bash
 git clone https://github.com/ggml-org/llama.cpp.git /tmp/llama.cpp
-git -C /tmp/llama.cpp checkout 15dd330d5529f7fbb158f2b0a9e93cec5fbcf548
+git -C /tmp/llama.cpp checkout 50283ac0e2d0eb3ff3b7b12cbf24cb46ffad9abb
 python3 integrations/llamacpp/apply_llamacpp_wiring.py /tmp/llama.cpp
 
 # CUDA architectures: 80 = A100, 86 = RTX 30xx, 89 = L4 / RTX 4090, 90 = H100, 120 = RTX 5090
@@ -72,7 +72,7 @@ cmake --build /tmp/llama.cpp/build-cuda --target llama-server llama-bench llama-
 The same preset works for the other live-verified GGUF families. Swap the model and context:
 
 ```bash
-# Qwen4-35B-A3B (GDN + native QSA hybrid, API v12 CUDA/ROCm, API v11 Metal; shard 1 of 2-shard UD-Q4_K_M GGUF)
+# Qwen4-35B-A3B (GDN + native QSA hybrid, API v13 across CUDA/ROCm/Metal; compact QSA kv_rows on CUDA SM >= 75; shard 1 of 2-shard UD-Q4_K_M GGUF)
 # ~22.95 GiB peak on A100; add `--n-cpu-moe 1` and `-ub 512` on ECC 24 GB L4
 /tmp/llama.cpp/build-cuda/bin/llama-server \
   -m Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf -ngl 99 -c 262144 -b 2048 -ub 2048 -fa on -np 1 \
@@ -109,8 +109,9 @@ For the high-compression tier (tight host RAM or GPU index VRAM), replace `--oas
 ```bash
 pip install -e .
 git clone https://github.com/sgl-project/sglang.git /tmp/sglang
-git -C /tmp/sglang checkout 168f85b3a1d85935da845cef2dd7fdd777329db1   # SGLang v1.0.0 (or branch `qwen4` / `lmsysorg/sglang:qwen4` for Qwen4-35B-A3B)
+git -C /tmp/sglang checkout 168f85b3a1d85935da845cef2dd7fdd777329db1   # SGLang v1.0.0 (or `qwen4` / `main` `d0cf3831`)
 pip install -e /tmp/sglang/python
+python3 integrations/sglang/apply_wiring.py /tmp/sglang integrations/sglang --check
 python3 integrations/sglang/apply_wiring.py /tmp/sglang integrations/sglang
 
 # Qwen4-35B-A3B-FP8 (Native QSA-guided offload on `lmsysorg/sglang:qwen4`, keeps default `fa3` + `--page-size 64`)
@@ -179,10 +180,10 @@ Full matrix with per-checkpoint evidence: [`docs/SUPPORTED_MODELS.md`](docs/SUPP
 |---|---|---|---|---|
 | **Dense GQA / MHA** (`D` 64 to 512) | `Qwen3-8B`, Llama 3.1/3.3, Mistral, Phi-4 | Yes | Yes | Yes |
 | **Recurrent + full-attention hybrids** | Qwen3.5/3.6/3.8 (GDN), Granite-4.0-H, Nemotron-H, Jamba, Falcon-H1 | Yes | Yes | Live-verified (`Granite-4.0-H-Micro`, `v0.34.0`); GDN/Mamba2 architecturally supported |
-| **SWA + full-attention hybrids** (`D <= 512`) | Gemma 4 31B / 26B-A4B (`D = 512`), Gemma 2/3 (`logit_cap`), gpt-oss 20B/120B (`sinks`) | Live-verified | Live-verified (incl. `OKVP1` `ram`/`nvme`/`mixed` on paged `SWAKVPool`) | Live-verified (`SupportsHMA`, `v0.34.0`) |
+| **SWA + full-attention hybrids** (`D <= 512`) | Gemma 4 31B / 26B-A4B (`D = 512`), Gemma 2/3 (`logit_cap`), gpt-oss 20B/120B (`sinks`), Meta Muse-Glimmer-1.5-30B (SWA-2048 RoPE + global NoPE) | Live-verified (Muse-Glimmer architecturally supported) | Live-verified (incl. `OKVP1` `ram`/`nvme`/`mixed` on paged `SWAKVPool`) | Live-verified (`SupportsHMA`, `v0.34.0`) |
 | **Shared-KV tail layers** (`num_kv_shared_layers > 0`) | Gemma 4 E4B / E2B, Gemma 3n | Live-verified on E4B | Live-verified on E4B | Architecturally supported (`SupportsHMA`) |
 | **Looped ShortConv + SWA + relative bias** | Inkling 2 Mini (`D = 128`, `rel_extent = 1024`) | Live-verified | Wired and kernel-tested (`cache_mode = "off"`) | Planned |
-| **Indexed sparse-attention hybrids (QSA)** | **`Qwen4-35B-A3B`** (`qwen4exp` / `qwen4_moe`, 30 GDN + 10 QSA) | Live-verified (CUDA + AMD MI300X ROCm; Metal QSA emulator-verified; `OKQ1` RAM/NVMe cache + `mtmd`) | Live-verified (H100 `lmsysorg/sglang:qwen4`; wired for `v1.0.0` + `qwen4` PR `#55182`; Vision, async prefill prefetch, combined `NEXTN` MTP + `OKQ2` RAM/NVMe cache, `TP > 1` consensus) | Planned (waiting on `v0.35.0`) |
+| **Indexed sparse-attention hybrids (QSA)** | **`Qwen4-35B-A3B`** (`qwen4exp` / `qwen4_moe`, 30 GDN + 10 QSA) | Live-verified (CUDA + AMD MI300X ROCm paired v12; API v13; Metal QSA emulator-verified; `OKQ1` RAM/NVMe cache + `mtmd`) | Live-verified (H100 `lmsysorg/sglang:qwen4`; wired for `v1.0.0`, `qwen4` PR `#55182`, and `main`; Vision, async prefill prefetch, combined `NEXTN` MTP + `OKQ2` RAM/NVMe cache, `TP > 1` consensus) | **Live-verified** (post-`v0.35.0` nightly / PR `#71659`, `okvp1_hma_v3`, `fp8`/`bf16`, `trust_remote_code=True`) |
 | **Multi-head latent attention (MLA)** | DeepSeek-V3/R1, GLM-5, Kimi K2 | Rejected at init | Rejected at init | Rejected at init |
 
 ---
@@ -211,8 +212,8 @@ Every number below comes from [`docs/summaries/benchmark-track-a-oasiskv.md`](do
 
 | Workload | Hardware | Stock baseline | **BasinKV** | Quality check |
 |---|---|---|---|---|
-| `Qwen4-35B-A3B-FP8` (Native QSA), `B = 12 x 128K` / `B = 16 x 64K` / `B = 32 x 64K` (1.94M tok) | 1x H100-80GB (`lmsysorg/sglang:qwen4`) | 537K KV cap (3 waves @ 12x128K: 515.1 tok/s pure decode; 2 waves @ 16x64K: 842.5 tok/s), 73.24 GiB VRAM | **2.10M-4.20M KV cap (3.91x-7.81x)**, **+2.3%-3.9%** warm TTFT vs stock, **759.9 tok/s (1.48x)** @ 12x128K, **908.3 tok/s (1.08x)** @ 16x64K, **982.6 tok/s** post-prefill @ `B = 32 x 64K` (1 wave, 67.75 GiB; 65.19 GiB @ B=16) | **62/62** exact passkeys; Vision byte-identical vs stock; **28/28** H100 CUDA tests |
-| `Qwen4-35B-A3B-FP8` (Native QSA + `NEXTN` MTP `3/1/4` & Combined `OKQ2` Prefix Cache) | 1x H100-80GB (`lmsysorg/sglang:qwen4`) | MTP: 149.5K KV cap (8 waves of 2 @ 16x64K: 40.51 s wall, 20.00 s mean TTFT, 202.25 tok/s agg), 74,664 MiB; Prefix: 3.352 s cold 58.6K TTFT | MTP: **2.10M KV cap (14.04x)**, **beats stock E2E on `B = 16 x 64K`** (**37.19 s wall (-8.2%)**, **15.57 s mean TTFT (-22.2%)**, **220.28 tok/s agg (+8.9%)**, **982.5 tok/s** post-prefill, 74,512 MiB); `OKQ2`: **0.181 s** standalone / **0.272 s** MTP warm RAM (238.6 tok/s), **0.608-0.611 s** NVMe restart | **42/42** exact passkeys (24/24 MTP + 7/7 standalone + 11/11 combined MTP+`OKQ2`) |
+| `Qwen4-35B-A3B-FP8` (Native QSA), `B = 12 x 128K` / `B = 16 x 64K` / `B = 32 x 64K` (1.94M tok) | 1x H100-80GB (`lmsysorg/sglang:qwen4`) | 537K KV cap (3 waves @ 12x128K: 49.25 s wall, 124.7 tok/s agg; 2 waves @ 16x64K: 33.55 s wall, 244.2 tok/s agg), 73.24 GiB VRAM | **2.10M-4.20M KV cap (3.91x-7.81x)**, **+2.3%-3.9%** warm TTFT vs stock, 1-wave `B = 12 x 128K` (56.08 s wall, **109.6 tok/s agg**), 1-wave `B = 16 x 64K` (40.70 s wall, **201.3 tok/s agg**), 1-wave `B = 32 x 64K` (101.19 s wall, **81.0 tok/s agg**, 67.75 GiB; 65.19 GiB @ B=16) | **62/62** exact passkeys; Vision byte-identical vs stock; **28/28** H100 CUDA tests |
+| `Qwen4-35B-A3B-FP8` (Native QSA + `NEXTN` MTP `3/1/4` & Combined `OKQ2` Prefix Cache) | 1x H100-80GB (`lmsysorg/sglang:qwen4`) | MTP: 149.5K KV cap (8 waves of 2 @ 16x64K: 40.51 s wall, 20.00 s mean TTFT, 202.3 tok/s agg), 74,664 MiB; Prefix: 3.352 s cold 58.6K TTFT | MTP: **2.10M KV cap (14.04x)**, **beats stock E2E on `B = 16 x 64K`** (**37.19 s wall (-8.2%)**, **15.57 s mean TTFT (-22.2%)**, **220.3 tok/s agg (+8.9%)**, 74,512 MiB); `OKQ2`: **0.181 s** standalone / **0.272 s** MTP warm RAM (238.6 tok/s), **0.608-0.611 s** NVMe restart | **42/42** exact passkeys (24/24 MTP + 7/7 standalone + 11/11 combined MTP+`OKQ2`) |
 | `Qwen3.8-27B` BF16, `B = 16 x 64K` (1.02M tok) | 1x A100-80GB | OOM w/ MTP (~97 no-MTP cap) | **581.4 tok/s** w/ native MTP, `18.13 GB` free | **16/16** unique passkeys |
 | `Qwen3.8-27B-FP8`, `B = 16 x 64K` (1.02M tok) | 1x H100-80GB | 358.0 tok/s FP8 KV (`264.8 s`) / 33.9 BF16 KV | **470.4 tok/s (1.31x)**, `130.3 s` wall (**2.03x** vs FP8 KV) | **16/16** passkeys; 5/5 64K RULER |
 | Cold block-sparse prefill @ 240K | 1x H100-80GB | 43.88 s dense streaming TTFT | **33.38 s (-10.50 s)** via fused Triton + UVA gather (`D = 64..512`) | **40/40** RULER fields (64K to 240K) |

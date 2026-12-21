@@ -334,25 +334,14 @@ def test_cuda_only_jit_loaders_fail_clearly_on_hip(monkeypatch: pytest.MonkeyPat
 
 @pytest.mark.parametrize("src_arg", [None, "integrations/sglang", "src/oasiskv/integrations/sglang"])
 def test_apply_wiring_copies_real_sources_not_shims(tmp_path: Path, src_arg: str | None) -> None:
-    """Run apply_wiring.py's file-copy phase (everything before the anchor edits) on a fake checkout."""
-    wiring = ROOT / "integrations/sglang/apply_wiring.py"
-    text = wiring.read_text()
-    copy_phase = text[: text.index("# ---- 1. server args")]
-    sg = tmp_path / "sglang" / "python/sglang/srt"
-    for sub in ("mem_cache", "managers", "layers/attention"):
-        (sg / sub).mkdir(parents=True)
-    argv = [str(wiring), str(tmp_path / "sglang")] + ([str(ROOT / src_arg)] if src_arg else [])
-    runner = (
-        "import sys\n"
-        f"sys.argv = {argv!r}\n"
-        f"__file__ = {str(wiring)!r}\n"
-        f"exec(compile({copy_phase!r}, __file__, 'exec'))\n"
-    )
-    res = subprocess.run(
-        [sys.executable, "-I", "-c", runner], cwd=tmp_path, capture_output=True, text=True, check=False
-    )
-    assert res.returncode == 0, res.stderr
+    """Run apply_wiring.py on a synthetic SGLang checkout and verify real runtime modules (not shims) are copied."""
+    from tests.test_sglang_wiring_preflight import _load_apply_wiring, _make_synthetic_sglang
 
+    sglang_root, _ = _make_synthetic_sglang(tmp_path, variant="main")
+    mod = _load_apply_wiring()
+    mod.apply_wiring(sglang_root, (ROOT / src_arg) if src_arg else None)
+
+    sg = sglang_root / "python/sglang/srt"
     real = ROOT / "src/oasiskv/integrations/sglang"
     copied = {
         "oasiskv_memory_pool.py": sg / "mem_cache/oasiskv_memory_pool.py",

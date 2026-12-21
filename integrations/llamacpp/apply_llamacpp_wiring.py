@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Apply OasisKV CUDA / ROCm-HIP / Apple Metal wiring to an upstream llama.cpp checkout.
 
-Pinned upstream commit: 15dd330d5529f7fbb158f2b0a9e93cec5fbcf548
+Pinned upstream commit: 50283ac0e2d0eb3ff3b7b12cbf24cb46ffad9abb (b13581)
 
 Usage:
     python3 apply_llamacpp_wiring.py /path/to/llama.cpp [--force] [--check-only]
@@ -15,7 +15,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-PINNED_COMMIT = "15dd330d5529f7fbb158f2b0a9e93cec5fbcf548"
+PINNED_COMMIT = "50283ac0e2d0eb3ff3b7b12cbf24cb46ffad9abb"
 
 
 def run(cmd: list[str], cwd: Path, check: bool = True) -> subprocess.CompletedProcess[str]:

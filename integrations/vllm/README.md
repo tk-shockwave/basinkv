@@ -9,7 +9,7 @@ This package completes BasinKV's serving engine triad alongside [`integrations/s
 
 | Mode | Upstream vLLM Fork Needed? | What It Gives You | Entrypoint |
 | --- | --- | --- | --- |
-| **Mode 1: Zero-Fork Plugin (`OasisKVConnector`, `SupportsHMA`)** | **None** (unmodified vLLM V1, verified live on v0.19.1 and v0.34.0) | Tier-2 DDR5 RAM LRU + Tier-3 4 KB-aligned NVMe `OKVP1` prefix cache for single-group and multi-group HMA (Full + SWA: Gemma 3, Gemma 4 `D = 512` + `D = 256`, gpt-oss; and Recurrent `MambaSpec` + Full: Granite-4.0-H Mamba2, Qwen3.5/3.6/3.8 GDN) with `INT8` (recommended default), `WHT-INT4` (`1.94x-1.97x` smaller on disk vs `INT8`), or uncompressed BF16 (`none`) for attention KV and lossless exact-boundary checkpoints for recurrent states. Supports legacy 5D, vLLM `0.34.0` 4D `[B, H, N, C]` attention views, and tuple or packed 2D/3D/4D `LBNHC` `MambaSpec` tensors. | `--kv-transfer-config` with `kv_connector="OasisKVConnector"` |
+| **Mode 1: Zero-Fork Plugin (`OasisKVConnector`, `SupportsHMA`)** | **None** (unmodified vLLM V1, verified live on `v0.19.1`, `v0.34.0`, and post-`v0.35.0` nightly `0.35.0rc1.dev499+gf07ca0633` / PR `#71659`) | Tier-2 DDR5 RAM LRU + Tier-3 4 KB-aligned NVMe `OKVP1` prefix cache for single-group, multi-group HMA (Full + SWA: Gemma 3, Gemma 4 `D = 512` + `D = 256`, gpt-oss; Recurrent `MambaSpec` + Full: Granite-4.0-H Mamba2, Qwen3.5/3.6/3.8 GDN), and post-`v0.35.0` (PR `#71659`) QSA hybrids (`Qwen4-35B-A3B`, `okvp1_hma_v3`) with `INT8` (recommended default), `WHT-INT4` (`1.94x-1.97x` smaller on disk vs `INT8`), or uncompressed BF16/FP8 (`none`) for attention KV and lossless exact-boundary checkpoints for recurrent states and QSA compressed indexer keys. Supports legacy 5D, vLLM `0.34.0` 4D `[B, H, N, C]` attention views, `v0.35.0` `ManagerConfig` / `KVQuantMode` schemas (`uint8`-backed FP8 on CUDA `e4m3fn` and ROCm `gfx94` `e4m3fnuz`), post-`v0.35.0` detached `mamba_prefill_checkpoints`, and tuple or packed 2D/3D/4D `LBNHC` `MambaSpec` tensors. | `--kv-transfer-config` with `kv_connector="OasisKVConnector"` |
 | **Mode 2: Full O(1)-VRAM Sparse Decode (`OasisVllmAttentionBackend`)** | Minimal 3-point V1 hook (see below) | Capped `W`-page GPU working set, Quest `INT8` (`alpha=0.25`) or `SphereIndex` `INT4` + async `bg_stream` lookahead prefetch, lazy `INT8`/`WHT-INT4`/`none` pinned host slabs, broad-model features (`D = 512`, `scaling = 1.0`, `logits_soft_cap`, learned `sinks`, SWA attention, `layer_id_map`), streaming prefill, and Tier-3 session spill/restore | `register()` (`vllm.general_plugins`) + `--attention-backend CUSTOM` |
 
 ---
@@ -35,7 +35,7 @@ Install the package into the vLLM environment (`pip install basinkv`, `pip insta
 
 **Precision choice for Mode 1:** `"pcie_quant": "int8"` is the recommended quality setting (halves RAM and NVMe footprint vs BF16). Set `"pcie_quant": "wht_int4"` for maximum compression (`1.94x` smaller on disk vs `int8` and `1.36x` faster NVMe loads on `Qwen3-8B`), or `"none"` for uncompressed BF16 when host RAM/NVMe is abundant. Pass it explicitly: the code defaults in `OasisVllmConfig` are `pcie_quant = "wht_int4"` and `cache_mode = "ram"`.
 
-**Model coverage for Mode 1:** dense models (single KV group) work on any verified version. Multi-group Full + SWA models (`SupportsHMA`) are live-verified on vLLM `0.34.0` with Gemma 3 4B and Gemma 4 26B-A4B (`D = 512`), and architecturally supported for gpt-oss and Gemma 4 E4B. Multi-group Recurrent + Full hybrids (`MambaSpec`: Mamba2 / GDN) are live-verified on unmodified vLLM `0.34.0` with `ibm-granite/granite-4.0-h-micro` (9 Mamba2 groups + 1 FullAttention group, both `mamba_cache_mode="none"` and `"align"`, exact token-ID parity and `0.0` Layer 0 `conv_state` diff) and architecturally supported for Qwen3.5/3.6/3.8 and Nemotron-H. MLA and unknown non-`MambaSpec` KV groups are rejected at init.
+**Model coverage for Mode 1:** dense models (single KV group) work on any verified version. Multi-group Full + SWA models (`SupportsHMA`) are live-verified on vLLM `0.34.0` with Gemma 3 4B and Gemma 4 26B-A4B (`D = 512`), and architecturally supported for gpt-oss, Gemma 4 E4B, and Meta Muse-Glimmer-1.5-30B. Multi-group Recurrent + Full hybrids (`MambaSpec`: Mamba2 / GDN) are live-verified on unmodified vLLM `0.34.0` with `ibm-granite/granite-4.0-h-micro` (9 Mamba2 groups + 1 FullAttention group, both `mamba_cache_mode="none"` and `"align"`, exact token-ID parity and `0.0` Layer 0 `conv_state` diff) and architecturally supported for Qwen3.5/3.6/3.8 and Nemotron-H. Native QSA hybrids (`Qwen4-35B-A3B`, `okvp1_hma_v3`) are live-verified on post-`v0.35.0` nightly `0.35.0rc1.dev499+gf07ca0633` / PR `#71659` (DigitalOcean H100-80GB across `fp8/none`, `fp8/int8`, `fp8/wht_int4`, and `bf16/none`: cold save, NVMe restart reload, and needle retrieval). MLA, unknown non-`MambaSpec` KV groups, and `calculate_kv_scales=True` with FP8/NVFP4 KV are rejected at init. Persistent prefix caches assume immutable model weights and static KV scales; in-place live weight reloads require restarting the connector with a fresh cache directory.
 
 ### 1. Two-Tier Mixed RAM LRU <-> NVMe Spill (`cache_mode="mixed"`, recommended)
 
@@ -131,7 +131,33 @@ vllm serve google/gemma-4-26B-A4B-it \
   }'
 ```
 
-### 5. Disabled (`cache_mode="off"`)
+### 5. Native QSA Hybrids (`Qwen4-35B-A3B`, vLLM `v0.35.0` + post-tag `main` / PR `#71659`)
+
+`OasisKVConnector` supports vLLM `v0.35.0` manager/quantization schemas (`FullAttentionManager`, `SlidingWindowManager.Params`, `MambaManager.Params`, `CircularBufferManager`, and `KVQuantMode`) and Qwen4 QSA Mode 1 (`okvp1_hma_v3`), verified live on DigitalOcean H100-80GB (`0.35.0rc1.dev499+gf07ca0633`):
+
+- **Version requirement:** The stock `v0.35.0` release tag lacks `Qwen4MoeForConditionalGeneration` registration from PR `#71659` and detached `mamba_prefill_checkpoints` exports; install a post-`v0.35.0` nightly (such as `0.35.0rc1.dev499+gf07ca0633`) or `main` commit containing PR `#71659`.
+- **Tokenizer flag:** Pass `--trust-remote-code` (`trust_remote_code=True`), required for `Qwen4Tokenizer`.
+- **FP8 `uint8` storage:** Qwen4 QSA FP8 stores K/V as `uint8` bytes under `KVQuantMode.FP8_PER_TENSOR` (platform `float8_e4m3fn` on CUDA, `float8_e4m3fnuz` on ROCm `gfx94`). Lossless `pcie_quant="none"` preserves exact FP8 bytes; lossy `int8` and `wht_int4` decode through the semantic FP8 dtype and clamp back to finite FP8 range on restore.
+- **Detached Mamba checkpoints & scratch groups:** Interior prefill recurrent checkpoints exported outside `req_to_blocks` via `scheduler_output.mamba_prefill_checkpoints` (`group_id -> {req_id: (query_offset, block_id)}`) are captured at exact block-aligned boundaries (malformed entries log a warning and are skipped without crashing the scheduler). `CircularBufferManager` scratch groups are skipped automatically, and QSA compressed indexer keys are saved losslessly.
+- **Fail-closed dynamic scaling check:** `calculate_kv_scales=True` is rejected at init with a `ValueError` whenever any KV group uses FP8, because dynamic per-step `k_scale`/`v_scale` cannot safely be replayed across requests or restarts.
+
+```bash
+vllm serve Qwen/Qwen4-35B-A3B-FP8 \
+  --trust-remote-code \
+  --no-enable-prefix-caching \
+  --kv-transfer-config '{
+    "kv_connector": "OasisKVConnector",
+    "kv_role": "kv_both",
+    "kv_connector_extra_config": {
+      "cache_mode": "nvme",
+      "pcie_quant": "int8",
+      "prefix_cache_dir": "/nvme/oasiskv_vllm_qwen4",
+      "prefix_cache_nvme_gb": 128
+    }
+  }'
+```
+
+### 6. Disabled (`cache_mode="off"`)
 
 ```bash
 OASISKV_VLLM_CONFIG='{"cache_mode":"off"}' \
